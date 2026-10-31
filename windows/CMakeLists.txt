@@ -100,6 +100,14 @@ if(PX68K_ENABLE_NATIVE_SPRITE)
     )
 endif()
 
+option(PX68K_ENABLE_NATIVE_3D "Native 3D (N3D) MMIO (0xeb5000)" ON)
+if(PX68K_ENABLE_NATIVE_3D)
+    list(APPEND CORE_C_SOURCES
+        ${CORE_DIR}/x68k/native_3d_io.c
+        ${CORE_DIR}/libretro/native_3d.c
+    )
+endif()
+
 set(CORE_CXX_SOURCES
     ${CORE_DIR}/fmgen/fmg_wrap.cpp
     ${CORE_DIR}/fmgen/fmgen.cpp
@@ -185,6 +193,9 @@ target_compile_definitions(arcl_windows_x68k PRIVATE
 )
 if(PX68K_ENABLE_NATIVE_SPRITE)
     target_compile_definitions(arcl_windows_x68k PRIVATE USE_NATIVE_SPRITE_IO)
+endif()
+if(PX68K_ENABLE_NATIVE_3D)
+    target_compile_definitions(arcl_windows_x68k PRIVATE USE_NATIVE_3D_IO)
 endif()
 
 # fmgen is old-style, loosely-typed C++; Makefile.libretro compiles it with

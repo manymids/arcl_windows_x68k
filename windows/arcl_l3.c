@@ -22,6 +22,9 @@
 #include "mfp.h"
 #include "palette.h"
 #include "tvram.h"
+#ifdef USE_NATIVE_3D_IO
+#include "native_3d.h"
+#endif
 
 struct arcl_l3 {
     arcl_control_t *control;
@@ -344,6 +347,85 @@ static int handle_opm(arcl_l3_t *l3, char *result_json, size_t result_size)
     return 1;
 }
 
+#ifdef USE_NATIVE_3D_IO
+/* x68k_n3d: Native 3D extension (Olivia / N3D, MMIO 0xeb5000).
+ * Reports timing, last flushed frame polygon/pixel/overdraw counts,
+ * viewport, projection, light, fog, view matrix, and loaded models. */
+extern void Native3DIO_GetFrameState(int *queue_count, int *present_count,
+                                     int *uses_present, int *do_clear,
+                                     unsigned *clear_color,
+                                     unsigned long *poly_count,
+                                     unsigned long *pixel_count);
+
+static int handle_n3d(arcl_l3_t *l3, char *result_json, size_t result_size)
+{
+    N3DGeomState gs;
+    N3DPerfState perf;
+    int queue_count = 0, present_count = 0, uses_present = 0, do_clear = 0;
+    unsigned clear_color = 0;
+    unsigned long poly_count = 0, pixel_count = 0;
+    size_t used = 0;
+    int i, first, area;
+
+    arcl_control_lock(l3->control);
+    Native3D_GetGeomState(&gs);
+    Native3DIO_GetPerfState(&perf);
+    Native3DIO_GetFrameState(&queue_count, &present_count, &uses_present,
+                             &do_clear, &clear_color, &poly_count, &pixel_count);
+    arcl_control_unlock(l3->control);
+    area = gs.vp_w * gs.vp_h;
+
+    mcp_json_appendf(result_json, result_size, &used,
+        "{\"timing\":{\"emulated_us\":%llu,\"submitted\":%llu,"
+        "\"displayed\":%llu,\"superseded\":%llu,\"update_fps\":%.3f,"
+        "\"emulated_fps\":%.3f,\"last_interval_ms\":%.3f,\"max_interval_ms\":%.3f,"
+        "\"raster_ms\":%.3f,\"max_raster_ms\":%.3f},\"debug_flags\":%u,",
+        (unsigned long long)perf.emulated_us, (unsigned long long)perf.submitted,
+        (unsigned long long)perf.displayed, (unsigned long long)perf.superseded,
+        perf.update_fps, perf.emulated_fps, perf.last_interval_ms, perf.max_interval_ms,
+        perf.raster_ms, perf.max_raster_ms, perf.debug_flags);
+    mcp_json_appendf(result_json, result_size, &used,
+        "\"last_frame\":{\"polys_drawn\":%lu,\"pixels_drawn\":%lu,"
+        "\"overdraw_x100\":%ld,\"items_presented\":%d,\"items_queued\":%d,"
+        "\"uses_present\":%s,\"cleared\":%s,\"clear_color\":%u},",
+        poly_count, pixel_count,
+        area > 0 ? (long)(pixel_count * 100 / (unsigned long)area) : 0L,
+        present_count, queue_count, uses_present ? "true" : "false",
+        do_clear ? "true" : "false", clear_color);
+    mcp_json_appendf(result_json, result_size, &used,
+        "\"viewport\":{\"x\":%d,\"y\":%d,\"w\":%d,\"h\":%d,\"z_buffer\":%s},",
+        gs.vp_x, gs.vp_y, gs.vp_w, gs.vp_h, gs.z_enable ? "true" : "false");
+    mcp_json_appendf(result_json, result_size, &used,
+        "\"projection\":{\"center_x\":%d,\"center_y\":%d,\"focal_q8\":%d,\"near_q16\":%ld},",
+        gs.proj_cx, gs.proj_cy, gs.proj_dist_q8, (long)gs.proj_near);
+    mcp_json_appendf(result_json, result_size, &used,
+        "\"light\":{\"x_q14\":%d,\"y_q14\":%d,\"z_q14\":%d,\"ambient\":%d},",
+        gs.light_x, gs.light_y, gs.light_z, gs.ambient);
+    mcp_json_appendf(result_json, result_size, &used,
+        "\"fog\":{\"color\":%u,\"near_q16\":%ld,\"far_q16\":%ld,\"enabled\":%s},",
+        gs.fog_color, (long)gs.fog_near, (long)gs.fog_far,
+        (gs.fog_far > gs.fog_near) ? "true" : "false");
+    mcp_json_appendf(result_json, result_size, &used, "\"view_slot\":%d,\"view_matrix\":[", gs.view_slot);
+    for (i = 0; i < 12; i++)
+        mcp_json_appendf(result_json, result_size, &used, "%s%ld", i ? "," : "", (long)gs.view_mat[i]);
+    mcp_json_appendf(result_json, result_size, &used, "],\"models\":[");
+    first = 1;
+    for (i = 0; i < N3D_MAX_MODELS; i++)
+    {
+        if (!gs.model_used[i])
+            continue;
+        mcp_json_appendf(result_json, result_size, &used,
+            "%s{\"slot\":%d,\"verts\":%d,\"faces\":%d,\"radius\":%d,\"two_sided\":%s}",
+            first ? "" : ",", i, gs.model_nverts[i], gs.model_nfaces[i],
+            gs.model_radius[i], gs.model_two_sided[i] ? "true" : "false");
+        first = 0;
+    }
+    mcp_json_appendf(result_json, result_size, &used, "]");
+    arcl_control_append_status(l3->control, result_json, result_size, used, -1);
+    return 1;
+}
+#endif /* USE_NATIVE_3D_IO */
+
 /* arcl_opm_shadow_init()/_shutdown() are NOT called here - see the matching
  * comment on arcl_l2_init() in arcl_l2.c: the OPM write hook fires from
  * the core unconditionally, in interactive launches too, so its lifecycle
@@ -394,6 +476,10 @@ int arcl_l3_call(const char *name, const char *request_json, void *userdata,
         return handle_vram(l3, request_json, result_json, result_size, error_message, error_size);
     if (strcmp(name, "x68k_opm") == 0)
         return handle_opm(l3, result_json, result_size);
+#ifdef USE_NATIVE_3D_IO
+    if (strcmp(name, "x68k_n3d") == 0)
+        return handle_n3d(l3, result_json, result_size);
+#endif
 
     mcp_json_set_error(error_message, error_size, "Unknown tool");
     return 0;

@@ -320,6 +320,18 @@ static const mcp_tool_definition_t g_l3_tools[] = {
       "until the guest writes to OPM again. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L3 }
+#ifdef USE_NATIVE_3D_IO
+    ,
+    { "x68k_n3d",
+      "X68000-specific L3 Observation. The native 3D extension (N3D, MMIO 0xeb5000): last_frame gives "
+      "polys_drawn and pixels_drawn for the frame last flushed, after near-plane clipping and backface "
+      "culling, and overdraw_x100 = pixels_drawn / viewport area x100. Also reports the viewport and "
+      "z-buffer, projection (center, focal Q8.8, near Q16.16), light, fog, the 3x4 Q16.16 view matrix "
+      "and every loaded model slot. timing counts PRESENTs consumed by the rasterizer; host metrics reset "
+      "on load. N3D is in the save state. Does not advance the machine.",
+      "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
+      MCP_LAYER_L3 }
+#endif
 };
 
 static const mcp_tool_definition_t g_l4_tools[] = {
