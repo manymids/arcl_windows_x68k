@@ -92,6 +92,14 @@ set(CORE_C_SOURCES
     ${CORE_DIR}/libretro-common/vfs/vfs_implementation.c
 )
 
+option(PX68K_ENABLE_NATIVE_SPRITE "Native sprite MMIO (0xeb7000)" ON)
+if(PX68K_ENABLE_NATIVE_SPRITE)
+    list(APPEND CORE_C_SOURCES
+        ${CORE_DIR}/x68k/native_sprite_io.c
+        ${CORE_DIR}/libretro/native_sprite.c
+    )
+endif()
+
 set(CORE_CXX_SOURCES
     ${CORE_DIR}/fmgen/fmg_wrap.cpp
     ${CORE_DIR}/fmgen/fmgen.cpp
@@ -175,6 +183,9 @@ target_compile_definitions(arcl_windows_x68k PRIVATE
     ARCL_WATCHPOINT
     ARCL_OPM_SHADOW
 )
+if(PX68K_ENABLE_NATIVE_SPRITE)
+    target_compile_definitions(arcl_windows_x68k PRIVATE USE_NATIVE_SPRITE_IO)
+endif()
 
 # fmgen is old-style, loosely-typed C++; Makefile.libretro compiles it with
 # -fpermissive too.

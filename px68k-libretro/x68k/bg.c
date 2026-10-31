@@ -15,6 +15,20 @@
 
 #include "m68000.h"
 
+/* ネイティブスプライト I/O (0xeb7000-0xeb7fff、オプション) */
+#ifdef USE_NATIVE_SPRITE_IO
+#include "../libretro/native_sprite.h"
+extern uint8_t FASTCALL NativeSpriteIO_Read(uint32_t adr);
+extern void FASTCALL NativeSpriteIO_Write(uint32_t adr, uint8_t data);
+#endif
+
+/* ネイティブ 3D (N3D) I/O (0xeb5000-0xeb5fff、オプション) */
+#ifdef USE_NATIVE_3D_IO
+#include "../libretro/native_3d.h"
+extern uint8_t FASTCALL Native3DIO_Read(uint32_t adr);
+extern void FASTCALL Native3DIO_Write(uint32_t adr, uint8_t data);
+#endif
+
 uint8_t	BG[0x8000];
 uint8_t	Sprite_Regs[0x800];
 uint8_t	BG_Regs[0x12];
@@ -88,10 +102,34 @@ void BG_Init(void)
 	for (i=0; i<0x12; i++)
 		BG_Write(0xeb0800+i, 0);
 	BG_CHREND = 0x8000;
+
+#ifdef USE_NATIVE_SPRITE_IO
+	/* ネイティブスプライト I/O の初期化 */
+	extern void NativeSpriteIO_Init(void);
+	NativeSpriteIO_Init();
+#endif
+
+#ifdef USE_NATIVE_3D_IO
+	/* ネイティブ 3D I/O の初期化 (描画先の登録は windraw.c が持つ) */
+	extern void Native3DIO_Init(void);
+	Native3DIO_Init();
+#endif
 }
 
 uint8_t FASTCALL BG_Read(uint32_t adr)
 {
+#ifdef USE_NATIVE_3D_IO
+	/* ネイティブ 3D I/O (0xeb5000-0xeb5fff) */
+	if ((adr >= 0xeb5000) && (adr < 0xeb6000))
+		return Native3DIO_Read(adr);
+#endif
+
+#ifdef USE_NATIVE_SPRITE_IO
+	/* ネイティブスプライト I/O (BG RAM と重ならない範囲 0xeb7000-0xeb7fff) */
+	if ((adr >= 0xeb7000) && (adr < 0xeb8000))
+		return NativeSpriteIO_Read(adr);
+#endif
+
 	if ((adr>=0xeb0000)&&(adr<0xeb0400))
 	{
 		adr -= 0xeb0000;
@@ -109,6 +147,22 @@ uint8_t FASTCALL BG_Read(uint32_t adr)
 
 void FASTCALL BG_Write(uint32_t adr, uint8_t data)
 {
+#ifdef USE_NATIVE_3D_IO
+	/* ネイティブ 3D I/O (0xeb5000-0xeb5fff) */
+	if ((adr >= 0xeb5000) && (adr < 0xeb6000)) {
+		Native3DIO_Write(adr, data);
+		return;
+	}
+#endif
+
+#ifdef USE_NATIVE_SPRITE_IO
+	/* ネイティブスプライト I/O (BG RAM と重ならない範囲 0xeb7000-0xeb7fff) */
+	if ((adr >= 0xeb7000) && (adr < 0xeb8000)) {
+		NativeSpriteIO_Write(adr, data);
+		return;
+	}
+#endif
+
 	uint32_t bg16chr;
 	int v  = 0;
 	int s1 = (((BG_Regs[0x11]  &4)?2:1)-((BG_Regs[0x11]  &16)?1:0));
