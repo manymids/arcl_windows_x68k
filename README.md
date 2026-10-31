@@ -28,6 +28,8 @@ px68k/
     keropi/
       iplrom.dat
       cgrom.dat
+      iplrom30.dat   (X68030 モード使用時)
+      rom30.dat      (X68030 モード使用時・推奨)
 ```
 
 上記のディレクトリは Git では管理されないため、新規 clone 後は必要に応じて作成してください。
@@ -82,14 +84,23 @@ windows\build\arcl_windows_x68k.exe --system-dir px68k\system C:\X68000\HUMAN302
 | `F1` | ウィンドウタイトルにフレーム番号・状態を表示 / 非表示 |
 | `F2` | 現在の画面を PNG ファイルとして保存 |
 
-CPU クロックおよび RAM 容量は次のように指定できます。
+CPU クロック、RAM 容量、CPU モード（68000 / 68030 / 68040）、および 030 拡張メモリは次のように指定できます。
 
 ```powershell
 windows\build\arcl_windows_x68k.exe --system-dir px68k\system --clock 25 --ram 8 C:\X68000\HUMAN302.XDF
+windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-mem C:\X68000\HUMAN302.XDF
 ```
 
 - `--clock`: `10`、`16`、`25`、`33`、`66`、`100` MHz（既定値: `10`）
 - `--ram`: `1`〜`12` MB（既定値: `2`）
+- `--cpu`: `68000`（既定値、C68K）、`68030` または `68040`（Musashi + 68881/68882 FPU / X68030 ハードウェアモード）
+- `--ext-mem`: X68030 モードで `$01000000` からの 16MB 拡張 RAM（IO DATA TS-6BE16 相当）を有効化（`--cpu 68030` 時は既定で有効、`--no-ext-mem` で無効化、`--ext-mem-experimental` で最大 256MB）
+
+### 拡張ハードウェア・ネイティブ拡張機能
+
+- **Mercury Unit (M288 / MU4 / DMAC CH2)**: `$ECC000 - $ECC1FF` にマップされる Mercury-Unit（YMF288 デュアル搭載・16bit DAC・MU4 4ch PCM ストリームエンジン・DMAC CH2 連係）に対応しています。
+- **Sylvia (Native Sprite I/O)**: `$EB7000 - $EB7FFF` にマップされるホスト側ネイティブスプライト拡張に対応しています。
+- **Olivia (Native 3D / N3D I/O)**: `$EB5000 - $EB5FFF` にマップされるホスト側ネイティブ 3D ラスタライザ拡張に対応しており、MCP の L3 ツール `x68k_n3d` からポリゴン・ピクセル描画統計やカメラ・モデル状態を観測できます。
 
 ## MCP モードで起動する
 
@@ -121,7 +132,7 @@ Copy-Item .mcp.json.example .mcp.json
 | L0 | 画面取得、キーボード、マウス、ジョイパッド、音声キャプチャ |
 | L1 | Human68k コンソール、ディスク交換、ホストディレクトリ |
 | L2 | レジスタ、メモリ、ブレークポイント、逆アセンブル |
-| L3 | 映像、VRAM、パレット、スプライト、DMA、割り込み、OPM |
+| L3 | 映像、VRAM、パレット、スプライト、DMA、割り込み、OPM、N3D (`x68k_n3d`) |
 | L4 | 名前付きスナップショット、巻き戻し、実行速度計測 |
 
 各 tool の正確な入力・出力形式は、MCP 接続後の `tools/list` が返す JSON Schema を参照してください。L2 以降にはエミュレート中の状態を書き換える機能が含まれるため、信頼できる MCP クライアントだけに接続してください。
@@ -143,9 +154,29 @@ Copy-Item .mcp.json.example .mcp.json
 | `arcl_common_spec.md` | ARCL tool の機種非依存コントラクト |
 | `.mcp.json.example` | MCP クライアント向け設定例 |
 | `.codex/config.toml.example` | Codex CLI 向け設定例 |
+| `LICENSE` | GNU General Public License v2 本文 |
 
-## ライセンス
+## ライセンス・著作権表示
 
-`px68k-libretro` と、このコアをリンクして配布する本フロントエンドは GPLv2 の条件に従います。ライセンス本文は [px68k-libretro/COPYING](px68k-libretro/COPYING) を参照してください。
+本プロジェクトは **無償・非営利のオープンソースソフトウェア（フリーソフト）** として、**GNU General Public License v2 (GPL v2)** の条件の下で公開・配布されています。ライセンス全文は [LICENSE](LICENSE) および [px68k-libretro/COPYING](px68k-libretro/COPYING) を参照してください。
 
-BIOS / CG-ROM およびディスクイメージの権利は、それぞれの権利者に帰属します。それらのファイルは本リポジトリのライセンス対象ではなく、同梱・再配布してはいけません。
+### 非商用（無償配布）に関する注意事項
+
+本プロジェクトに含まれる音源エミュレータ `fmgen`（[px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt)）およびオリジナル `WinX68k`（[px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt)）のライセンス条項により、**配布する際には無償のフリーソフトとすること**、また **商用利用（商用ソフトへの組み込みや有償配布等）を行わないこと** が定められています。改変・再配布を行う場合は、これらの非商用条件および各ソースファイル内の著作権・クレジット表示をそのまま保持してください。
+
+### 組み込みコンポーネントとクレジット
+
+本プロジェクトは以下のオープンソース・フリーソフトウェアコンポーネントを含んでおり、それぞれのライセンス（いずれも GPL v2 と両立）および著作権表示に従います。
+
+- **WinX68k / Keropi** — Copyright (c) 2000-02 Kenjo (けんじょ) ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt))
+- **px68k / px68k-libretro** — Hissorii, Awed, libretro contributors (GPL v2, [px68k-libretro/COPYING](px68k-libretro/COPYING))
+- **FM Sound Generator (fmgen)** — Copyright (C) 1998-2003 cisc ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt))
+- **C68K M68000 Emulation Core** — Copyright 2003-2004 Stephane Dallongeville (GPL v2)
+- **Musashi M68000/020/030/040 Processor Emulator** — Copyright 1998-2002 Karl Stenerud (MIT License, [px68k-libretro/m68000/musashi/m68k.h](px68k-libretro/m68000/musashi/m68k.h))
+- **68851/68030/68040 PMMU & MB89352 SPC (MAME derived)** — R. Belmont, Nicola Salmoria and the MAME Team (BSD-3-Clause / GPL-2.0+, [px68k-libretro/m68000/musashi/m68kmmu.h](px68k-libretro/m68000/musashi/m68kmmu.h), [px68k-libretro/x68k/spc030.c](px68k-libretro/x68k/spc030.c))
+- **SoftFloat IEC/IEEE Floating-Point Arithmetic Package** — John R. Hauser / MAME adaptation (BSD-style / Public Domain, [px68k-libretro/m68000/musashi/softfloat/README.txt](px68k-libretro/m68000/musashi/softfloat/README.txt))
+- **libretro-common** — Copyright (C) 2010-2020 The RetroArch team (MIT / GPL)
+
+### 実機 ROM / BIOS / ディスクイメージについて
+
+X68000 実機の BIOS / CG-ROM（`iplrom.dat`, `cgrom.dat`, `iplrom30.dat`, `rom30.dat` 等）、Human68k システムディスク、および市販ソフトウェアのディスクイメージの権利は、シャープ株式会社および各権利者に帰属します。それらのファイルは本リポジトリのライセンス対象ではなく、一切同梱・再配布してはいけません。

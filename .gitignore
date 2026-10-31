@@ -1,14 +1,47 @@
-# BIOS/CG-ROM firmware dumps - Sharp copyrighted, do not redistribute
+# BIOS/CG-ROM/SCSI/OPNA firmware & sample dumps - Sharp copyrighted, do not redistribute
 # (see px68k/system/keropi/ note in README.md)
-px68k/system/keropi/*.dat
+px68k/system/
+**/iplrom*.dat
+**/IPLROM*.dat
+**/cgrom*.dat
+**/CGROM*.dat
+**/CGROM.TMP
+**/rom30*.dat
+**/ROM30*.dat
+**/scsi*rom.dat
+**/SCSI*ROM.DAT
+**/2608_*.wav
 
-# Human68k OS boot disk image - Sharp copyrighted
+# Disk images (Human68k OS, game disks, HDD images) - do not redistribute
 /HUMAN302.XDF
+/CH68_101.2HD
+*.xdf
+*.XDF
+*.d88
+*.D88
+*.dim
+*.DIM
+*.2hd
+*.2HD
+*.2hs
+*.2HS
+*.hdf
+*.HDF
+*.hds
+*.HDS
+*.mos
+*.MOS
 
 # Runtime-generated, machine-specific files (absolute paths, save data)
 px68k/system/keropi/config
-**/sram.dat
+**/sram*.dat
+**/SRAM*.DAT
+**/rtc.dat
+**/RTC.DAT
 **/px68k-arcl.log
+
+# Local CMake/Ninja build artifacts and compiled binaries
+/windows/build/
 
 # Backup of px68k-libretro's original nested .git (upstream history, not needed in this repo's history - see commit message)
 /archive/px68k-libretro.git.bak/
@@ -16,7 +49,6 @@ px68k/system/keropi/config
 # Untracked by request: development artifacts, test disk image, and the
 # local convenience launcher - kept on disk, not part of this repo's history
 /archive/
-/CH68_101.2HD
 /run.bat
 
 # Local MCP client config - contains machine-specific absolute paths.

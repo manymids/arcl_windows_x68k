@@ -27,6 +27,8 @@ px68k/
     keropi/
       iplrom.dat
       cgrom.dat
+      iplrom30.dat   (when using X68030 mode)
+      rom30.dat      (recommended when using X68030 mode)
 ```
 
 The directory is not tracked by Git. Create it after a fresh clone if necessary:
@@ -77,14 +79,23 @@ Interactive mode processes GUI events, rendering, and emulation on one thread. I
 | `F1` | Toggle frame/state information in the window title |
 | `F2` | Save the current display as a PNG image |
 
-CPU clock and RAM size can be selected at startup:
+CPU clock, RAM size, CPU mode (68000 / 68030 / 68040), and 030 expansion memory can be selected at startup:
 
 ```powershell
 windows\build\arcl_windows_x68k.exe --system-dir px68k\system --clock 25 --ram 8 C:\X68000\HUMAN302.XDF
+windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-mem C:\X68000\HUMAN302.XDF
 ```
 
 - `--clock`: `10`, `16`, `25`, `33`, `66`, or `100` MHz (default: `10`)
 - `--ram`: `1` through `12` MB (default: `2`)
+- `--cpu`: `68000` (default, C68K), `68030`, or `68040` (Musashi + 68881/68882 FPU / X68030 hardware mode)
+- `--ext-mem`: Enable 16 MB expansion RAM at `$01000000` (IO DATA TS-6BE16 equivalent) in X68030 mode (enabled by default with `--cpu 68030`; disable with `--no-ext-mem`, or enable up to 256 MB with `--ext-mem-experimental`)
+
+### Expansion hardware & native extensions
+
+- **Mercury Unit (M288 / MU4 / DMAC CH2)**: Supports the Mercury-Unit mapped at `$ECC000 - $ECC1FF` (dual YMF288, 16-bit DAC, MU4 4-channel PCM stream engine, and DMAC CH2 integration).
+- **Sylvia (Native Sprite I/O)**: Supports the host-rendered native sprite extension mapped at `$EB7000 - $EB7FFF`.
+- **Olivia (Native 3D / N3D I/O)**: Supports the host-rendered native 3D rasterizer extension mapped at `$EB5000 - $EB5FFF`, with polygon/pixel statistics and camera/model inspection via the `x68k_n3d` L3 MCP tool.
 
 ## Run in MCP mode
 
@@ -116,7 +127,7 @@ Copy-Item .mcp.json.example .mcp.json
 | L0 | Display capture, keyboard, mouse, joypad, and audio capture |
 | L1 | Human68k console, media changes, and host directories |
 | L2 | Registers, memory, breakpoints, and disassembly |
-| L3 | Video, VRAM, palette, sprites, DMA, IRQ, and OPM |
+| L3 | Video, VRAM, palette, sprites, DMA, IRQ, OPM, and N3D (`x68k_n3d`) |
 | L4 | Named snapshots, rewind, and speed measurement |
 
 Use the JSON Schema returned by `tools/list` after connecting for the exact input and output contract of each tool. L2 and higher include operations that can modify emulated state; connect only trusted MCP clients.
@@ -139,9 +150,29 @@ Use the JSON Schema returned by `tools/list` after connecting for the exact inpu
 | `arcl_common_spec.en.md` | English ARCL cross-machine tool contract |
 | `.mcp.json.example` | MCP client configuration example |
 | `.codex/config.toml.example` | Codex CLI configuration example |
+| `LICENSE` | Full text of the GNU General Public License v2 |
 
-## License
+## License and Copyright Notices
 
-px68k-libretro and this frontend, which links with the core, are distributed under GPLv2. See [px68k-libretro/COPYING](px68k-libretro/COPYING) for the full license text.
+This project is released as **free, non-commercial open-source software (freeware)** under the terms of the **GNU General Public License v2 (GPL v2)**. See [LICENSE](LICENSE) and [px68k-libretro/COPYING](px68k-libretro/COPYING) for the full license text.
 
-BIOS/CG-ROM files and disk images belong to their respective rights holders. They are not licensed by this repository and must not be bundled or redistributed with it.
+### Non-Commercial Distribution Notice
+
+In accordance with the license terms of the `fmgen` sound generator ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt)) and the original `WinX68k` emulator ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt)), **any distribution or derivative work must be distributed free of charge as freeware**, and **commercial use or integration into commercial software requires prior permission from the respective authors**. Preserve all existing copyright headers, credits, and license notices when modifying or redistributing this repository.
+
+### Included Components and Credits
+
+This project incorporates the following open-source and freeware components, each compatible with GPL v2:
+
+- **WinX68k / Keropi** — Copyright (c) 2000-02 Kenjo ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt))
+- **px68k / px68k-libretro** — Hissorii, Awed, libretro contributors (GPL v2, [px68k-libretro/COPYING](px68k-libretro/COPYING))
+- **FM Sound Generator (fmgen)** — Copyright (C) 1998-2003 cisc ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt))
+- **C68K M68000 Emulation Core** — Copyright 2003-2004 Stephane Dallongeville (GPL v2)
+- **Musashi M68000/020/030/040 Processor Emulator** — Copyright 1998-2002 Karl Stenerud (MIT License, [px68k-libretro/m68000/musashi/m68k.h](px68k-libretro/m68000/musashi/m68k.h))
+- **68851/68030/68040 PMMU & MB89352 SPC (MAME derived)** — R. Belmont, Nicola Salmoria and the MAME Team (BSD-3-Clause / GPL-2.0+, [px68k-libretro/m68000/musashi/m68kmmu.h](px68k-libretro/m68000/musashi/m68kmmu.h), [px68k-libretro/x68k/spc030.c](px68k-libretro/x68k/spc030.c))
+- **SoftFloat IEC/IEEE Floating-Point Arithmetic Package** — John R. Hauser / MAME adaptation (BSD-style / Public Domain, [px68k-libretro/m68000/musashi/softfloat/README.txt](px68k-libretro/m68000/musashi/softfloat/README.txt))
+- **libretro-common** — Copyright (C) 2010-2020 The RetroArch team (MIT / GPL)
+
+### Hardware ROM / BIOS and Disk Images
+
+X68000 BIOS / CG-ROM files (`iplrom.dat`, `cgrom.dat`, `iplrom30.dat`, `rom30.dat`, etc.), Human68k system disks, and commercial disk images belong to Sharp Corporation and their respective rights holders. They are not covered by this repository's license and must never be bundled or redistributed with it.
