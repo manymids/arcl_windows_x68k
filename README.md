@@ -99,8 +99,9 @@ windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-
 ### 拡張ハードウェア・ネイティブ拡張機能
 
 - **Mercury Unit (M288 / MU4 / DMAC CH2)**: `$ECC000 - $ECC1FF` にマップされる Mercury-Unit（YMF288 デュアル搭載・16bit DAC・MU4 4ch PCM ストリームエンジン・DMAC CH2 連係）に対応しています。
-- **Sylvia (Native Sprite I/O)**: `$EB7000 - $EB7FFF` にマップされるホスト側ネイティブスプライト拡張に対応しています。
-- **Olivia (Native 3D / N3D I/O)**: `$EB5000 - $EB5FFF` にマップされるホスト側ネイティブ 3D ラスタライザ拡張に対応しており、MCP の L3 ツール `x68k_n3d` からポリゴン・ピクセル描画統計やカメラ・モデル状態を観測できます。
+- **Sylvia (Native Sprite I/O)**: `$EB7000 - $EB7FFF` にマップされるホスト側ネイティブスプライト拡張に対応しています（詳細仕様: [Sylvia_Sprite_Engine_Spec.md](Sylvia_Sprite_Engine_Spec.md)）。
+- **Olivia (Native 3D / N3D I/O)**: `$EB5000 - $EB5FFF` にマップされるホスト側ネイティブ 3D ラスタライザ拡張に対応しており、MCP の L3 ツール `x68k_n3d` からポリゴン・ピクセル描画統計やカメラ・モデル状態を観測できます（詳細仕様: [Olivia_Polygon_Engine_Spec.md](Olivia_Polygon_Engine_Spec.md)）。
+- **X68030 Serenity システム仕様**: 68030 + Sylvia + Olivia の統合アーキテクチャ仕様は [X68030_Serenity_Spec.md](X68030_Serenity_Spec.md) を参照してください。
 
 ## MCP モードで起動する
 
@@ -152,6 +153,9 @@ Copy-Item .mcp.json.example .mcp.json
 | `windows/` | Windows フロントエンド、MCP サーバー、CMake 設定 |
 | `px68k-libretro/` | px68k-libretro コアのソース（ARCL 用の最小フックを含む） |
 | `arcl_common_spec.md` | ARCL tool の機種非依存コントラクト |
+| `X68030_Serenity_Spec.md` | X68030 Serenity 全体アーキテクチャ仕様書 |
+| `Sylvia_Sprite_Engine_Spec.md` | ネイティブスプライトエンジン「Sylvia」詳細仕様書 |
+| `Olivia_Polygon_Engine_Spec.md` | ネイティブ 3D ポリゴンエンジン「Olivia」(N3D) 詳細仕様書 |
 | `.mcp.json.example` | MCP クライアント向け設定例 |
 | `.codex/config.toml.example` | Codex CLI 向け設定例 |
 | `LICENSE` | GNU General Public License v2 本文 |

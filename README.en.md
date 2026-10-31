@@ -94,8 +94,9 @@ windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-
 ### Expansion hardware & native extensions
 
 - **Mercury Unit (M288 / MU4 / DMAC CH2)**: Supports the Mercury-Unit mapped at `$ECC000 - $ECC1FF` (dual YMF288, 16-bit DAC, MU4 4-channel PCM stream engine, and DMAC CH2 integration).
-- **Sylvia (Native Sprite I/O)**: Supports the host-rendered native sprite extension mapped at `$EB7000 - $EB7FFF`.
-- **Olivia (Native 3D / N3D I/O)**: Supports the host-rendered native 3D rasterizer extension mapped at `$EB5000 - $EB5FFF`, with polygon/pixel statistics and camera/model inspection via the `x68k_n3d` L3 MCP tool.
+- **Sylvia (Native Sprite I/O)**: Supports the host-rendered native sprite extension mapped at `$EB7000 - $EB7FFF` (specification: [Sylvia_Sprite_Engine_Spec.md](Sylvia_Sprite_Engine_Spec.md)).
+- **Olivia (Native 3D / N3D I/O)**: Supports the host-rendered native 3D rasterizer extension mapped at `$EB5000 - $EB5FFF`, with polygon/pixel statistics and camera/model inspection via the `x68k_n3d` L3 MCP tool (specification: [Olivia_Polygon_Engine_Spec.md](Olivia_Polygon_Engine_Spec.md)).
+- **X68030 Serenity System Architecture**: See [X68030_Serenity_Spec.md](X68030_Serenity_Spec.md) for the integrated 68030 + Sylvia + Olivia architecture specification.
 
 ## Run in MCP mode
 
@@ -148,6 +149,9 @@ Use the JSON Schema returned by `tools/list` after connecting for the exact inpu
 | `px68k-libretro/` | px68k-libretro source with minimal ARCL hooks |
 | `arcl_common_spec.md` | Japanese ARCL cross-machine tool contract |
 | `arcl_common_spec.en.md` | English ARCL cross-machine tool contract |
+| `X68030_Serenity_Spec.md` | X68030 Serenity overall system architecture specification |
+| `Sylvia_Sprite_Engine_Spec.md` | Native sprite engine "Sylvia" specification |
+| `Olivia_Polygon_Engine_Spec.md` | Native 3D polygon engine "Olivia" (N3D) specification |
 | `.mcp.json.example` | MCP client configuration example |
 | `.codex/config.toml.example` | Codex CLI configuration example |
 | `LICENSE` | Full text of the GNU General Public License v2 |
