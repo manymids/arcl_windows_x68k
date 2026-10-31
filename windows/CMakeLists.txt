@@ -48,6 +48,7 @@ set(CORE_C_SOURCES
     ${CORE_DIR}/x68k/irqh.c
     ${CORE_DIR}/x68k/mem_wrap.c
     ${CORE_DIR}/x68k/mercury.c
+    ${CORE_DIR}/x68k/mercury_mu4.c
     ${CORE_DIR}/x68k/mfp.c
     ${CORE_DIR}/x68k/palette.c
     ${CORE_DIR}/x68k/midi.c
@@ -166,7 +167,6 @@ set_source_files_properties(
 # reverts mem_wrap.c to byte-identical upstream behavior.
 target_compile_definitions(arcl_windows_x68k PRIVATE
     __LIBRETRO__
-    NO_MERCURY
     PX68K_DUAL_CPU
     HAVE_NO_LANGEXTRA
     USE_LIBRETRO_VFS

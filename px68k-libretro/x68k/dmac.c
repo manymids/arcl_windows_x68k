@@ -8,12 +8,28 @@
 #include "adpcm.h"
 #include "mercury.h"
 #include "dmac.h"
+#include "../libretro/prop.h"
+#include "../x68k/x68kmemory.h"
+#include "../libretro/prop.h"
+#include "spc030.h"
+#if defined(PX68K_DUAL_CPU)
+#include "../m68000/musashi/m68k.h"
+#endif
 
 dmac_ch	DMA[4];
 
 static int DMA_IntCH = 0;
 static int DMA_LastInt = 0;
 static int (*IsReady[4])(void) = { 0, 0, 0, 0 };
+
+/*
+ * Mercury CH2 CSR bit0: PCM8++ polls bit0 high/low on CSR *reads* before
+ * starting DMA (HD63450 REQ / idle handshake). Never stash synthetics in
+ * DMA[ch].CSR — that broke bit3/bit7 completion vs Mcry_LRTiming merges.
+ */
+#ifndef NO_MERCURY
+static uint8_t dma_ch2_csr_idle_toggle;
+#endif
 
 static uint32_t FASTCALL DMA_Int(uint8_t irq);
 
@@ -118,6 +134,13 @@ int DMAC_StateAction(StateMem *sm, int load, int data_only)
 static int ADPCM_IsReady(void)    { return 1; }
 static int DMA_DummyIsReady(void) { return 0; }
 
+static int DMA_CH1_IsReady(void)
+{
+	if (SPC030_IsActive())
+		return SPC030_DMA_IsReady();
+	return SASI_IsReady();
+}
+
 static void DMA_SetReadyCB(int ch, int (*func)(void))
 {
 	if ( (ch>=0)&&(ch<=3) ) IsReady[ch] = func;
@@ -137,6 +160,16 @@ static uint32_t FASTCALL DMA_Int(uint8_t irq)
 					ret = ((uint32_t)(DMA[i].EIV));
 				else
 					ret = ((uint32_t)(DMA[i].NIV));
+				if (ret == 0u || ret == 0xffu)
+				{
+					/* NIV/EIV not programmed — do not deliver vector 0. */
+#if defined(PX68K_DUAL_CPU)
+					ret = (uint32_t)M68K_INT_ACK_SPURIOUS;
+#else
+					ret = 0xfffffffeu;
+#endif
+					break;
+				}
 				DMA_IntCH &= ~bit;
 				break;
 			}
@@ -159,16 +192,22 @@ uint8_t FASTCALL DMA_Read(uint32_t adr)
    switch (off)
    {
       case 0x00:
-         if ((ch == 2) && (off == 0))
-         {
+      {
+         uint8_t csr = DMA[ch].CSR;
 #ifndef NO_MERCURY
-            DMA[ch].CSR = (DMA[ch].CSR & 0xfe) | (Mcry_LRTiming & 1);
-#else
-            DMA[ch].CSR = (DMA[ch].CSR & 0xfe);
-            Mcry_LRTiming ^= 1;
-#endif
+         if (ch == 2)
+         {
+            if (csr & 0x08)
+               csr = (csr & 0xfe) | (Mcry_LRTiming & 1);
+            else
+            {
+               dma_ch2_csr_idle_toggle ^= 1;
+               csr = (csr & 0xfe) | (dma_ch2_csr_idle_toggle & 1);
+            }
          }
-         return DMA[ch].CSR;
+#endif
+         return csr;
+      }
       case 0x01:
          return DMA[ch].CER;
       case 0x04:
@@ -474,6 +513,9 @@ int FASTCALL DMA_Exec(int ch)
 		dst = &DMA[ch].DAR;
 	}
 
+	if (!(DMA[ch].CSR & 0x08))
+		return 0;
+
 	while ( (DMA[ch].CSR&0x08) && (!(DMA[ch].CCR&0x20)) && (!(DMA[ch].CSR&0x80)) && (DMA[ch].MTC) && (((DMA[ch].OCR&3)!=2)||(IsReady[ch]())) ) {
 		BusErrFlag = 0;
 		switch ( ((DMA[ch].OCR>>4)&3)+((DMA[ch].DCR>>1)&4) ) {
@@ -618,6 +660,7 @@ int FASTCALL DMA_Exec(int ch)
 		}
 		if ( (DMA[ch].OCR&3)!=1 ) break;
 	}
+
 	return 0;
 }
 
@@ -626,6 +669,9 @@ void DMA_Init(void)
 	int i;
 	DMA_IntCH = 0;
 	DMA_LastInt = 0;
+#ifndef NO_MERCURY
+	dma_ch2_csr_idle_toggle = 0;
+#endif
 	for (i=0; i<4; i++) {
 		memset(&DMA[i], 0, sizeof(dmac_ch));
 		DMA[i].CSR = 0;
@@ -633,9 +679,9 @@ void DMA_Init(void)
 		DMA_SetReadyCB(i, DMA_DummyIsReady);
 	}
 	DMA_SetReadyCB(0, FDC_IsDataReady);
-	DMA_SetReadyCB(1, SASI_IsReady);
+	DMA_SetReadyCB(1, DMA_CH1_IsReady);
 #ifndef	NO_MERCURY
-	DMA_SetReadyCB(2, Mcry_IsReady);
+	DMA_SetReadyCB(2, Mercury_CH2_IsReady);
 #endif
 	DMA_SetReadyCB(3, ADPCM_IsReady);
 }

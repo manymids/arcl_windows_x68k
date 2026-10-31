@@ -5,6 +5,9 @@
 #include "m68000.h"
 #include "irqh.h"
 #include "mercury.h"
+#ifndef NO_MERCURY
+#include "mercury_mu4.h"
+#endif
 #include <math.h>
 
 #define MCRY_IRQ 4
@@ -49,6 +52,21 @@ int Mcry_IsReady(void)
 	return (Mcry_SampleCnt > 0);
 }
 
+/*
+ * CH2: PCM8++ 等は M256 側で DMA→ecc080 のバイト流しが主で、OUT+EXREQ の細かい
+ * 窓まで再現するとむしろ詰まりやすい。ecc090 後も ACKIG|M256 が無い OUT だけ止める。
+ * （mu4 の EXPCL/EXREQ ティッカーはポート読み取り用に mercury_mu4 で動かす）
+ */
+int Mercury_CH2_IsReady(void)
+{
+	/*
+	 * PCM8++ waits on CH2 progress while installing.  The older sample-clock
+	 * gate can leave the driver spinning with no visible bus error, so keep
+	 * Mercury DMA serviceable and let Mcry_Write buffer/drop only at audio mix.
+	 */
+	return 1;
+}
+
 /* Store data in the buffer for the amount of MPU clock time elapsed */
 void FASTCALL Mcry_PreUpdate(uint32_t clock)
 {
@@ -60,6 +78,13 @@ void FASTCALL Mcry_PreUpdate(uint32_t clock)
 	}
 	M288_Timer(clock);
 }
+
+#ifndef NO_MERCURY
+void FASTCALL Mcry_MU4AdvanceCpuCycles(uint32_t m68k_cycles)
+{
+	MercuryMU4_AdvanceCpuCycles(m68k_cycles);
+}
+#endif
 
 /* Fill the buffer as requested by DSound */
 void FASTCALL Mcry_Update(int16_t *buffer, size_t length)
@@ -112,14 +137,17 @@ static INLINE void Mcry_WriteOne(void)
 		if (Mcry_WrPtr>=Mcry_BufSize) Mcry_WrPtr=0;
 	}
 	Mcry_Count -= Mcry_SampleRate;
-	Mcry_SampleCnt--;
+	if (Mcry_SampleCnt > 0)
+		Mcry_SampleCnt--;
 }
 
 void FASTCALL Mcry_Write(uint32_t adr, uint8_t data)
 {
 	if ((adr == 0xecc080)||(adr == 0xecc081)||(adr == 0xecc000)||(adr == 0xecc001))	/* Data Port */
 	{
-		if ( Mcry_SampleCnt<=0 ) return;
+		/* Driver/DMA may write faster than audio pacing; never drop bytes */
+		if (Mcry_SampleCnt < 1)
+			Mcry_SampleCnt = 1;
 		if ( Mcry_Status&2 )
       {
          /* Stereo */
@@ -164,13 +192,21 @@ void FASTCALL Mcry_Write(uint32_t adr, uint8_t data)
 			}
 		}
 	}
+	else if (adr == 0xecc090 || adr == 0xecc010)
+	{
+#ifndef NO_MERCURY
+		MercuryMU4_WriteCommandHigh(data);
+#endif
+		Mcry_SetClock();
+	}
 	else if ((adr == 0xecc091)||(adr == 0xecc011))
 	{
+#ifndef NO_MERCURY
+		MercuryMU4_WriteCommandLow(data);
+#endif
 		if (Mcry_Status != data)
-		{
 			Mcry_Status = data;
-			Mcry_SetClock();
-		}
+		Mcry_SetClock();
 	}
 	else if ( adr== 0xecc0b1 ) /* Int Vector */
 		Mcry_Vector = data;
@@ -181,10 +217,16 @@ void FASTCALL Mcry_Write(uint32_t adr, uint8_t data)
 uint8_t FASTCALL Mcry_Read(uint32_t adr)
 {
 	uint8_t ret = 0;
-	if ((adr == 0xecc080)||(adr == 0xecc081)||(adr == 0xecc000)||(adr == 0xecc001)) { }
+	if ((adr == 0xecc080)||(adr == 0xecc081)||(adr == 0xecc000)||(adr == 0xecc001))
+		ret = 0xff; /* poll read: pretend FIFO non-empty / idle */
 	else if ((adr == 0xecc0a1)||(adr == 0xecc021))	/* Status Port */
-		ret = ((Mcry_Status&0xf0)|0x0f);
-	else if ((adr == 0xecc091)||(adr == 0xecc011)) { }
+		ret = (uint8_t)((Mcry_Status & 0xf0) | 0x0f); /* bits3-0: look idle/ready */
+	else if ((adr == 0xecc091)||(adr == 0xecc011)) {
+#ifndef NO_MERCURY
+		if (MercuryMU4_SawHighByteWrite())
+			ret = (uint8_t)((MercuryMU4_DebugGetPortUpper() | MercuryMU4_DebugGetPortCommand()) & 0xff);
+#endif
+	}
 	else if ((adr == 0xecc090)||(adr == 0xecc010))
 	{
 		ret = (Mcry_LRTiming<<3);
@@ -194,20 +236,36 @@ uint8_t FASTCALL Mcry_Read(uint32_t adr)
 		ret = Mcry_Vector;
 	else if ( (adr>=0xecc0c0)&&(adr<=0xecc0c7)&&(adr&1) ) /* Full-bloom version of Mercury OPN */
 		ret = M288_Read((uint8_t)((adr>>1)&3));
-	else if ( adr>=0xecc100 ) /* Bus Error? */
-		BusErrFlag = 1;
+	else
+		ret = 0xff;
 	return ret;
 }
 
 /* Regenerated Clock Settings */
 void Mcry_SetClock(void)
 {
-	static int32_t Mcry_Clocks[8] = { 22050, 16000, 22050, 24000 };
-	Mcry_ClockRate = Mcry_Clocks[(Mcry_Status>>4)&3];
-	if (Mcry_Status&0x80)
-      Mcry_ClockRate *= 2;
-	Mcry_Count      = 0;
-	Mcry_PreCounter = 0;
+	int32_t newrate = 0;
+	int got = 0;
+#ifndef NO_MERCURY
+	if (MercuryMU4_SawHighByteWrite()) {
+		int hz = MercuryMU4_GetDataRateHz();
+		if (hz > 0) {
+			newrate = (int32_t)hz;
+			got = 1;
+		}
+	}
+#endif
+	if (!got) {
+		static int32_t Mcry_Clocks[8] = { 22050, 16000, 22050, 24000 };
+		newrate = Mcry_Clocks[(Mcry_Status>>4)&3];
+		if (Mcry_Status&0x80)
+			newrate *= 2;
+	}
+	if (newrate != Mcry_ClockRate) {
+		Mcry_ClockRate = newrate;
+		Mcry_Count      = 0;
+		Mcry_PreCounter = 0;
+	}
 }
 
 /*
@@ -242,9 +300,13 @@ void Mcry_Init(const char* path)
 	Mcry_LRTiming = 0;
 	Mcry_PreCounter = 0;
 
-	Mcry_SetClock();
-
 	M288_Init(8000000, path);
+#ifndef NO_MERCURY
+	MercuryMU4_Init();
+	MercuryMU4_Reset();
+#endif
+	Mcry_SetClock();
+	Mcry_SampleCnt = 1;
 }
 
 void Mcry_Cleanup(void)
