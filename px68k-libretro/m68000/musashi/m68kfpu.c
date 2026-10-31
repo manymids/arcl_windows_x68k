@@ -1,15 +1,19 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <setjmp.h>
 
-extern void exit(int);
+extern jmp_buf m68ki_bus_error_jmp_buf;
 
 static void fatalerror(const char *format, ...) {
+      /* Scope A: unimplemented FPU corner cases must not abort the host.
+       * Raise an F-line exception and unwind to the Musashi execute loop. */
       va_list ap;
       va_start(ap,format);
-      vfprintf(stderr,format,ap);  /* JFF: fixed. Was using fprintf and arguments were wrong */
+      vfprintf(stderr,format,ap);
       va_end(ap);
-      exit(1);
+      m68ki_exception_1111();
+      longjmp(m68ki_bus_error_jmp_buf, 1);
 }
 
 #define FPCC_N			0x08000000

@@ -2,6 +2,7 @@
 #define _STATE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 #include <boolean.h>
 #include <retro_inline.h>
@@ -32,6 +33,8 @@ extern "C" {
 
 int PX68KSS_SaveSM(void *st, int, int, const void*, const void*, const void*);
 int PX68KSS_LoadSM(void *st, int, int);
+/* Read-only preflight: reject states whose 030 expansion size differs. */
+int PX68KSS_Check030Memory(const void *data, size_t size, bool fast, uint32_t current_size, unsigned current_profile);
 
 /* Flag for a single, >= 1 byte native-endian variable */
 #define PX68KSTATE_RLSB            0x80000000

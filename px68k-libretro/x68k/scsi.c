@@ -9,6 +9,7 @@
 #include "winx68k.h"
 #include "m68000.h"
 #include "scsi.h"
+#include "../libretro/prop.h"
 
 uint8_t	SCSIIPL[0x2000];
 
@@ -31,7 +32,8 @@ void SCSI_Init(void)
 		0x4e, 0x75,							/* $ea0042 "rts" */
 		0x53, 0x43, 0x53, 0x49, 0x45, 0x58,	/* $ea0044 ID "SCSIEX" (SCSI card ID) */
 		0x13, 0xc1, 0x00, 0xe9, 0xf8, 0x00,	/* $ea004a "move.b d1, $e9f800" (SCSI IOCS call entry point) */
-		0x4e, 0x75,							/* $ea0050 "rts" */
+		0x70, 0xff,							/* $ea0050 "moveq #-1, d0" (IOCS failure) */
+		0x4e, 0x75,							/* $ea0052 "rts" */
 	};
 	int i;
 	uint8_t tmp;
@@ -50,5 +52,13 @@ void FASTCALL SCSI_Write(uint32_t adr, uint8_t data) { }
 
 uint8_t FASTCALL SCSI_Read(uint32_t adr)
 {
+	/*
+	 * X68030: there is no CZ-6BS1 external SCSI board, and the synthesized
+	 * SCSIEX stub must stay invisible.  If Human68k finds its "SCSIEX" ID at
+	 * $EA0044 it re-vectors IOCS $F5 ($7D4) to the stub's moveq #-1 handler,
+	 * cutting off the working internal SPC IOCS mid-boot.  Read as empty bus.
+	 */
+	if ((Config.XVIMode & 3) == 3)
+		return 0xff;
 	return SCSIIPL[(adr^1)&0x1fff];
 }

@@ -1,8 +1,202 @@
 #include <stdio.h>
 #include "m68kcpu.h"
+#if defined(PX68K_DUAL_CPU)
+#include "prop.h"
+#include "px68k_m68030_fline.h"
+#endif
+/* MC68060UM C.2.2: preserve operand reads, roll back EA register changes.
+ * Cycle costs remain the functional 040 approximation. */
+static void m68ki_060_unimplemented_integer(void)
+{
+    uint sr;
+    int i;
+    for(i = 8; i < 16; ++i) REG_DA[i] = REG_DA_SAVE[i];
+    sr = m68ki_init_exception();
+    m68ki_stack_frame_0000(REG_PPC, sr, 61);
+    m68ki_jump_vector(61);
+    USE_CYCLES(CYC_EXCEPTION[61] - CYC_INSTRUCTION[REG_IR]);
+}
+
+/* Return true when the instruction has completed through an exception or
+ * signed overflow. Called after the operand read in both arithmetic backends. */
+static int m68ki_060_divl_special(uint word2, uint divisor)
+{
+    if(BIT_A(word2)) { m68ki_060_unimplemented_integer(); return 1; }
+    /* Hatari newcpu_common.c: zero clears C; signed overflow leaves the
+     * quotient/remainder registers unchanged and preserves N/Z. */
+    if(!divisor) FLAG_C = CFLAG_CLEAR;
+    else if(BIT_B(word2) && divisor == 0xffffffff &&
+        REG_D[(word2 >> 12) & 7] == 0x80000000)
+    {
+        FLAG_V = VFLAG_SET;
+        FLAG_C = CFLAG_CLEAR;
+        return 1;
+    }
+    return 0;
+}
+
 extern void m68040_fpu_op0(void);
 extern void m68040_fpu_op1(void);
 extern void m68881_mmu_ops(void);
+
+static uint m68ki_moves_read(uint ea,uint fc,unsigned size)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) return m68ki_060_mmu_read_moves(ea,fc,size);
+#endif
+    return size==1 ? m68ki_read_8_fc(ea,fc) : size==2 ? m68ki_read_16_fc(ea,fc) : m68ki_read_32_fc(ea,fc);
+}
+static void m68ki_moves_write(uint ea,uint fc,unsigned size,uint value)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write_moves(ea,fc,size,value); return; }
+#endif
+    if(size==1) m68ki_write_8_fc(ea,fc,value);
+    else if(size==2) m68ki_write_16_fc(ea,fc,value);
+    else m68ki_write_32_fc(ea,fc,value);
+}
+
+static uint m68ki_rmw_read(uint ea,unsigned size)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) return m68ki_060_mmu_read_rmw(ea,FLAG_S|FUNCTION_CODE_USER_DATA,size);
+#endif
+    return size==1 ? m68ki_read_8(ea) : size==2 ? m68ki_read_16(ea) : m68ki_read_32(ea);
+}
+static void m68ki_rmw_write(uint ea,unsigned size,uint value)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write_rmw(ea,FLAG_S|FUNCTION_CODE_USER_DATA,size,value); return; }
+#endif
+    if(size==1) m68ki_write_8(ea,value);
+    else if(size==2) m68ki_write_16(ea,value);
+    else m68ki_write_32(ea,value);
+}
+
+static uint m68ki_lrmw_read(uint ea,unsigned size)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) return m68ki_060_mmu_read_locked(ea,FLAG_S|FUNCTION_CODE_USER_DATA,size);
+#endif
+    {
+        uint value;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+        if(CPU_TYPE==CPU_TYPE_030) m68ki_cpu.mmu030_lrmw_active=1;
+#endif
+        value=size==1 ? m68ki_read_8(ea) : size==2 ? m68ki_read_16(ea) : m68ki_read_32(ea);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+        m68ki_cpu.mmu030_lrmw_active=0;
+#endif
+        return value;
+    }
+}
+static void m68ki_lrmw_write(uint ea,unsigned size,uint value)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write_locked(ea,FLAG_S|FUNCTION_CODE_USER_DATA,size,value); return; }
+#endif
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+    if(CPU_TYPE==CPU_TYPE_030) m68ki_cpu.mmu030_lrmw_active=1;
+#endif
+    if(size==1) m68ki_write_8(ea,value);
+    else if(size==2) m68ki_write_16(ea,value);
+    else m68ki_write_32(ea,value);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+    m68ki_cpu.mmu030_lrmw_active=0;
+#endif
+}
+
+static uint m68ki_movem_pd_value(uint reg,uint size)
+{
+#if M68K_EMULATE_060
+    /* 060 predecrement MOVEM stores the initial EA minus one operand size
+     * when the EA register itself occurs anywhere in the transfer list. */
+    if(CPU_TYPE_IS_060(CPU_TYPE) && reg==8+(REG_IR&7)) return AY-size;
+#endif
+    return REG_DA[reg];
+}
+
+/* Functional bitfield path for the opt-in 030/060 MMU profiles. Read the minimum
+ * span, using the reference's 1/2/(2+1)/4/(4+1) transfers; all reads precede
+ * writes. Legacy register and non-MMU paths retain their existing handlers. */
+static int m68ki_060_bitfield_memory(uint word2,uint ea)
+{
+#if M68K_EMULATE_060 || (defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK)
+    int active030=0, active060=0;
+#if M68K_EMULATE_060
+    active060=!!M68KI_060_MMU_ACTIVE;
+#endif
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+    active030=CPU_TYPE==CPU_TYPE_030;
+#endif
+    if(active030 || active060) {
+        unsigned op=(REG_IR>>8)&7, reg=(word2>>12)&7;
+        sint offset=BIT_B(word2) ? MAKE_INT_32(REG_D[(word2>>6)&7]) : (word2>>6)&31;
+        uint width=BIT_5(word2) ? REG_D[word2&7] : word2;
+        sint delta=offset/8;
+        unsigned bit=(uint)offset&7, bytes, first, tail, shift, n;
+        uint mask, field, replacement, flag_field, a, b=0;
+        uint64 packed, wide_mask;
+        unsigned modifying=op==2 || op==4 || op==6 || op==7;
+        if(offset<0 && bit) delta--;
+        ea+=delta;
+        width=((width-1)&31)+1;
+        bytes=(bit+width+7)/8;
+        first=bytes==3 ? 2 : bytes==5 ? 4 : bytes;
+        tail=bytes-first;
+        if(active030) {
+            int pc_relative=(REG_IR&0x3fu)==0x3au || (REG_IR&0x3fu)==0x3bu;
+            if(pc_relative) {
+                a=first==1 ? m68ki_read_program_8(ea) : first==2 ? m68ki_read_program_16(ea) : m68ki_read_program_32(ea);
+                if(tail) b=m68ki_read_program_8(ea+first);
+            } else {
+                a=m68ki_rmw_read(ea,first);
+                if(tail) b=m68ki_rmw_read(ea+first,1);
+            }
+        }
+#if M68K_EMULATE_060
+        else {
+            a=modifying ? m68ki_rmw_read(ea,first) : m68ki_060_mmu_read(ea,FLAG_S|FUNCTION_CODE_USER_DATA,first,0);
+            if(tail) b=modifying ? m68ki_rmw_read(ea+first,1) : m68ki_060_mmu_read(ea+first,FLAG_S|FUNCTION_CODE_USER_DATA,1,0);
+        }
+#endif
+        packed=((uint64)a<<(tail*8))|b;
+        shift=bytes*8-bit-width;
+        mask=width==32 ? 0xffffffffu : (1u<<width)-1;
+        field=(uint)(packed>>shift)&mask;
+        flag_field=op==7 ? REG_D[reg]&mask : field;
+        FLAG_N=(flag_field>>(width-1))<<7;
+        FLAG_Z=flag_field;
+        FLAG_V=VFLAG_CLEAR; FLAG_C=CFLAG_CLEAR;
+        if(op==1) REG_D[reg]=field;
+        else if(op==3) REG_D[reg]=field&((uint)1<<(width-1)) ? field|~mask : field;
+        else if(op==5) {
+            for(n=0;n<width && !(field&((uint)1<<(width-1-n)));n++) {}
+            REG_D[reg]=(uint)offset+n;
+        }
+        if(modifying) {
+            replacement=op==2 ? field^mask : op==4 ? 0 : op==6 ? mask : REG_D[reg]&mask;
+            wide_mask=(uint64)mask<<shift;
+            packed=(packed&~wide_mask)|((uint64)replacement<<shift);
+            m68ki_rmw_write(ea,first,(uint)(packed>>(tail*8)));
+            if(tail) m68ki_rmw_write(ea+first,1,(uint)packed&0xff);
+        }
+        return 1;
+    }
+#endif
+    (void)word2; (void)ea;
+    return 0;
+}
+
+static void m68ki_move_32_pd_write(uint ea,uint value)
+{
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_write_32(ea,value); return; }
+#endif
+    /* Preserve the historical bus ordering outside the experimental 060 path. */
+    m68ki_write_16(ea+2,value&0xffff);
+    m68ki_write_16(ea,(value>>16)&0xffff);
+}
 
 /* ======================================================================== */
 /* ========================= INSTRUCTION HANDLERS ========================= */
@@ -21,9 +215,32 @@ static void m68k_op_1111(void)
 }
 
 
+/*
+ * Coprocessor IDs 110 and 111 are reserved by Motorola: a 68020/68030 takes the
+ * F-line exception for them without running any coprocessor bus cycle.  The
+ * X68000 line-F libraries live at cp-id 111 ($FE00-$FEFF for FLOAT2/FPACK, e.g.
+ * __LMUL), so accepting those opcodes as a silent no-op would make them return
+ * their operands unchanged.
+ */
+static inline int m68ki_cp_id_is_reserved(void)
+{
+	return ((REG_IR >> 9) & 7) >= 6;
+}
+
+
 static void m68k_op_040fpu0_32(void)
 {
-	if(CPU_TYPE_IS_030_PLUS(CPU_TYPE))
+#if defined(PX68K_DUAL_CPU) && (!defined(M68K_EXPERIMENTAL_030_WALK) || !M68K_EXPERIMENTAL_030_WALK)
+	if (CPU_TYPE == CPU_TYPE_030 && !px68k_x68030_has_float_rom)
+	{
+		px68k_m68030_absorb_fline();
+		return;
+	}
+#endif
+	/* Only 68040-class FPU opcodes are handled here.
+	 * 68030/68EC030 without external FPU must trap as unimplemented.
+	 */
+	if(CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
 	{
 		m68040_fpu_op0();
 		return;
@@ -34,7 +251,14 @@ static void m68k_op_040fpu0_32(void)
 
 static void m68k_op_040fpu1_32(void)
 {
-	if(CPU_TYPE_IS_030_PLUS(CPU_TYPE))
+#if defined(PX68K_DUAL_CPU) && (!defined(M68K_EXPERIMENTAL_030_WALK) || !M68K_EXPERIMENTAL_030_WALK)
+	if (CPU_TYPE == CPU_TYPE_030 && !px68k_x68030_has_float_rom)
+	{
+		px68k_m68030_absorb_fline();
+		return;
+	}
+#endif
+	if(CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
 	{
 		m68040_fpu_op1();
 		return;
@@ -73,7 +297,7 @@ static void m68k_op_abcd_8_mm_ax7(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(src) + LOW_NIBBLE(dst) + XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -91,7 +315,7 @@ static void m68k_op_abcd_8_mm_ax7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -99,7 +323,7 @@ static void m68k_op_abcd_8_mm_ay7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(src) + LOW_NIBBLE(dst) + XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -117,7 +341,7 @@ static void m68k_op_abcd_8_mm_ay7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -125,7 +349,7 @@ static void m68k_op_abcd_8_mm_axy7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(src) + LOW_NIBBLE(dst) + XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -143,7 +367,7 @@ static void m68k_op_abcd_8_mm_axy7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -151,7 +375,7 @@ static void m68k_op_abcd_8_mm(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(src) + LOW_NIBBLE(dst) + XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -169,7 +393,7 @@ static void m68k_op_abcd_8_mm(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -769,7 +993,7 @@ static void m68k_op_add_8_re_ai(void)
 {
 	uint ea = EA_AY_AI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -777,7 +1001,7 @@ static void m68k_op_add_8_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -785,7 +1009,7 @@ static void m68k_op_add_8_re_pi(void)
 {
 	uint ea = EA_AY_PI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -793,7 +1017,7 @@ static void m68k_op_add_8_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -801,7 +1025,7 @@ static void m68k_op_add_8_re_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -809,7 +1033,7 @@ static void m68k_op_add_8_re_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -817,7 +1041,7 @@ static void m68k_op_add_8_re_pd(void)
 {
 	uint ea = EA_AY_PD_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -825,7 +1049,7 @@ static void m68k_op_add_8_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -833,7 +1057,7 @@ static void m68k_op_add_8_re_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -841,7 +1065,7 @@ static void m68k_op_add_8_re_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -849,7 +1073,7 @@ static void m68k_op_add_8_re_di(void)
 {
 	uint ea = EA_AY_DI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -857,7 +1081,7 @@ static void m68k_op_add_8_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -865,7 +1089,7 @@ static void m68k_op_add_8_re_ix(void)
 {
 	uint ea = EA_AY_IX_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -873,7 +1097,7 @@ static void m68k_op_add_8_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -881,7 +1105,7 @@ static void m68k_op_add_8_re_aw(void)
 {
 	uint ea = EA_AW_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -889,7 +1113,7 @@ static void m68k_op_add_8_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -897,7 +1121,7 @@ static void m68k_op_add_8_re_al(void)
 {
 	uint ea = EA_AL_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -905,7 +1129,7 @@ static void m68k_op_add_8_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -913,7 +1137,7 @@ static void m68k_op_add_16_re_ai(void)
 {
 	uint ea = EA_AY_AI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -921,7 +1145,7 @@ static void m68k_op_add_16_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -929,7 +1153,7 @@ static void m68k_op_add_16_re_pi(void)
 {
 	uint ea = EA_AY_PI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -937,7 +1161,7 @@ static void m68k_op_add_16_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -945,7 +1169,7 @@ static void m68k_op_add_16_re_pd(void)
 {
 	uint ea = EA_AY_PD_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -953,7 +1177,7 @@ static void m68k_op_add_16_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -961,7 +1185,7 @@ static void m68k_op_add_16_re_di(void)
 {
 	uint ea = EA_AY_DI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -969,7 +1193,7 @@ static void m68k_op_add_16_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -977,7 +1201,7 @@ static void m68k_op_add_16_re_ix(void)
 {
 	uint ea = EA_AY_IX_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -985,7 +1209,7 @@ static void m68k_op_add_16_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -993,7 +1217,7 @@ static void m68k_op_add_16_re_aw(void)
 {
 	uint ea = EA_AW_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1001,7 +1225,7 @@ static void m68k_op_add_16_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1009,7 +1233,7 @@ static void m68k_op_add_16_re_al(void)
 {
 	uint ea = EA_AL_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1017,7 +1241,7 @@ static void m68k_op_add_16_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1025,7 +1249,7 @@ static void m68k_op_add_32_re_ai(void)
 {
 	uint ea = EA_AY_AI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1033,7 +1257,7 @@ static void m68k_op_add_32_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1041,7 +1265,7 @@ static void m68k_op_add_32_re_pi(void)
 {
 	uint ea = EA_AY_PI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1049,7 +1273,7 @@ static void m68k_op_add_32_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1057,7 +1281,7 @@ static void m68k_op_add_32_re_pd(void)
 {
 	uint ea = EA_AY_PD_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1065,7 +1289,7 @@ static void m68k_op_add_32_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1073,7 +1297,7 @@ static void m68k_op_add_32_re_di(void)
 {
 	uint ea = EA_AY_DI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1081,7 +1305,7 @@ static void m68k_op_add_32_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1089,7 +1313,7 @@ static void m68k_op_add_32_re_ix(void)
 {
 	uint ea = EA_AY_IX_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1097,7 +1321,7 @@ static void m68k_op_add_32_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1105,7 +1329,7 @@ static void m68k_op_add_32_re_aw(void)
 {
 	uint ea = EA_AW_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1113,7 +1337,7 @@ static void m68k_op_add_32_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1121,7 +1345,7 @@ static void m68k_op_add_32_re_al(void)
 {
 	uint ea = EA_AL_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1129,7 +1353,7 @@ static void m68k_op_add_32_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1365,7 +1589,7 @@ static void m68k_op_addi_8_ai(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1373,7 +1597,7 @@ static void m68k_op_addi_8_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1381,7 +1605,7 @@ static void m68k_op_addi_8_pi(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1389,7 +1613,7 @@ static void m68k_op_addi_8_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1397,7 +1621,7 @@ static void m68k_op_addi_8_pi7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1405,7 +1629,7 @@ static void m68k_op_addi_8_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1413,7 +1637,7 @@ static void m68k_op_addi_8_pd(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1421,7 +1645,7 @@ static void m68k_op_addi_8_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1429,7 +1653,7 @@ static void m68k_op_addi_8_pd7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1437,7 +1661,7 @@ static void m68k_op_addi_8_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1445,7 +1669,7 @@ static void m68k_op_addi_8_di(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1453,7 +1677,7 @@ static void m68k_op_addi_8_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1461,7 +1685,7 @@ static void m68k_op_addi_8_ix(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1469,7 +1693,7 @@ static void m68k_op_addi_8_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1477,7 +1701,7 @@ static void m68k_op_addi_8_aw(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1485,7 +1709,7 @@ static void m68k_op_addi_8_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1493,7 +1717,7 @@ static void m68k_op_addi_8_al(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1501,7 +1725,7 @@ static void m68k_op_addi_8_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1525,7 +1749,7 @@ static void m68k_op_addi_16_ai(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_AI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1533,7 +1757,7 @@ static void m68k_op_addi_16_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1541,7 +1765,7 @@ static void m68k_op_addi_16_pi(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1549,7 +1773,7 @@ static void m68k_op_addi_16_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1557,7 +1781,7 @@ static void m68k_op_addi_16_pd(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1565,7 +1789,7 @@ static void m68k_op_addi_16_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1573,7 +1797,7 @@ static void m68k_op_addi_16_di(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_DI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1581,7 +1805,7 @@ static void m68k_op_addi_16_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1589,7 +1813,7 @@ static void m68k_op_addi_16_ix(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_IX_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1597,7 +1821,7 @@ static void m68k_op_addi_16_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1605,7 +1829,7 @@ static void m68k_op_addi_16_aw(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AW_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1613,7 +1837,7 @@ static void m68k_op_addi_16_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1621,7 +1845,7 @@ static void m68k_op_addi_16_al(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AL_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1629,7 +1853,7 @@ static void m68k_op_addi_16_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1653,7 +1877,7 @@ static void m68k_op_addi_32_ai(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_AI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1661,7 +1885,7 @@ static void m68k_op_addi_32_ai(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1669,7 +1893,7 @@ static void m68k_op_addi_32_pi(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1677,7 +1901,7 @@ static void m68k_op_addi_32_pi(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1685,7 +1909,7 @@ static void m68k_op_addi_32_pd(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1693,7 +1917,7 @@ static void m68k_op_addi_32_pd(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1701,7 +1925,7 @@ static void m68k_op_addi_32_di(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_DI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1709,7 +1933,7 @@ static void m68k_op_addi_32_di(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1717,7 +1941,7 @@ static void m68k_op_addi_32_ix(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_IX_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1725,7 +1949,7 @@ static void m68k_op_addi_32_ix(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1733,7 +1957,7 @@ static void m68k_op_addi_32_aw(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AW_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1741,7 +1965,7 @@ static void m68k_op_addi_32_aw(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1749,7 +1973,7 @@ static void m68k_op_addi_32_al(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AL_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_32(res);
@@ -1757,7 +1981,7 @@ static void m68k_op_addi_32_al(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -1781,7 +2005,7 @@ static void m68k_op_addq_8_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1789,7 +2013,7 @@ static void m68k_op_addq_8_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1797,7 +2021,7 @@ static void m68k_op_addq_8_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1805,7 +2029,7 @@ static void m68k_op_addq_8_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1813,7 +2037,7 @@ static void m68k_op_addq_8_pi7(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1821,7 +2045,7 @@ static void m68k_op_addq_8_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1829,7 +2053,7 @@ static void m68k_op_addq_8_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1837,7 +2061,7 @@ static void m68k_op_addq_8_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1845,7 +2069,7 @@ static void m68k_op_addq_8_pd7(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1853,7 +2077,7 @@ static void m68k_op_addq_8_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1861,7 +2085,7 @@ static void m68k_op_addq_8_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1869,7 +2093,7 @@ static void m68k_op_addq_8_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1877,7 +2101,7 @@ static void m68k_op_addq_8_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1885,7 +2109,7 @@ static void m68k_op_addq_8_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1893,7 +2117,7 @@ static void m68k_op_addq_8_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1901,7 +2125,7 @@ static void m68k_op_addq_8_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1909,7 +2133,7 @@ static void m68k_op_addq_8_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_8(res);
@@ -1917,7 +2141,7 @@ static void m68k_op_addq_8_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -1949,7 +2173,7 @@ static void m68k_op_addq_16_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1957,7 +2181,7 @@ static void m68k_op_addq_16_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1965,7 +2189,7 @@ static void m68k_op_addq_16_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1973,7 +2197,7 @@ static void m68k_op_addq_16_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1981,7 +2205,7 @@ static void m68k_op_addq_16_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -1989,7 +2213,7 @@ static void m68k_op_addq_16_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -1997,7 +2221,7 @@ static void m68k_op_addq_16_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -2005,7 +2229,7 @@ static void m68k_op_addq_16_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -2013,7 +2237,7 @@ static void m68k_op_addq_16_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -2021,7 +2245,7 @@ static void m68k_op_addq_16_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -2029,7 +2253,7 @@ static void m68k_op_addq_16_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -2037,7 +2261,7 @@ static void m68k_op_addq_16_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -2045,7 +2269,7 @@ static void m68k_op_addq_16_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst;
 
 	FLAG_N = NFLAG_16(res);
@@ -2053,7 +2277,7 @@ static void m68k_op_addq_16_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -2085,7 +2309,7 @@ static void m68k_op_addq_32_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2094,7 +2318,7 @@ static void m68k_op_addq_32_ai(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2102,7 +2326,7 @@ static void m68k_op_addq_32_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2111,7 +2335,7 @@ static void m68k_op_addq_32_pi(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2119,7 +2343,7 @@ static void m68k_op_addq_32_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2128,7 +2352,7 @@ static void m68k_op_addq_32_pd(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2136,7 +2360,7 @@ static void m68k_op_addq_32_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2145,7 +2369,7 @@ static void m68k_op_addq_32_di(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2153,7 +2377,7 @@ static void m68k_op_addq_32_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2162,7 +2386,7 @@ static void m68k_op_addq_32_ix(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2170,7 +2394,7 @@ static void m68k_op_addq_32_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2179,7 +2403,7 @@ static void m68k_op_addq_32_aw(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2187,7 +2411,7 @@ static void m68k_op_addq_32_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst;
 
 
@@ -2196,7 +2420,7 @@ static void m68k_op_addq_32_al(void)
 	FLAG_X = FLAG_C = CFLAG_ADD_32(src, dst, res);
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -2258,7 +2482,7 @@ static void m68k_op_addx_8_mm_ax7(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -2268,7 +2492,7 @@ static void m68k_op_addx_8_mm_ax7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -2276,7 +2500,7 @@ static void m68k_op_addx_8_mm_ay7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -2286,7 +2510,7 @@ static void m68k_op_addx_8_mm_ay7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -2294,7 +2518,7 @@ static void m68k_op_addx_8_mm_axy7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -2304,7 +2528,7 @@ static void m68k_op_addx_8_mm_axy7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -2312,7 +2536,7 @@ static void m68k_op_addx_8_mm(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -2322,7 +2546,7 @@ static void m68k_op_addx_8_mm(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -2330,7 +2554,7 @@ static void m68k_op_addx_16_mm(void)
 {
 	uint src = OPER_AY_PD_16();
 	uint ea  = EA_AX_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -2340,7 +2564,7 @@ static void m68k_op_addx_16_mm(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
@@ -2348,7 +2572,7 @@ static void m68k_op_addx_32_mm(void)
 {
 	uint src = OPER_AY_PD_32();
 	uint ea  = EA_AX_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = src + dst + XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -2358,7 +2582,7 @@ static void m68k_op_addx_32_mm(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
@@ -2715,322 +2939,322 @@ static void m68k_op_and_32_er_i(void)
 static void m68k_op_and_8_re_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_8_re_al(void)
 {
 	uint ea = EA_AL_8();
-	uint res = DX & m68ki_read_8(ea);
+	uint res = DX & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_16_re_al(void)
 {
 	uint ea = EA_AL_16();
-	uint res = DX & m68ki_read_16(ea);
+	uint res = DX & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_and_32_re_ai(void)
 {
 	uint ea = EA_AY_AI_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_pi(void)
 {
 	uint ea = EA_AY_PI_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_pd(void)
 {
 	uint ea = EA_AY_PD_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_di(void)
 {
 	uint ea = EA_AY_DI_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_ix(void)
 {
 	uint ea = EA_AY_IX_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_aw(void)
 {
 	uint ea = EA_AW_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
 static void m68k_op_and_32_re_al(void)
 {
 	uint ea = EA_AL_32();
-	uint res = DX & m68ki_read_32(ea);
+	uint res = DX & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3048,14 +3272,14 @@ static void m68k_op_andi_8_ai(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_AI_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3063,14 +3287,14 @@ static void m68k_op_andi_8_pi(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PI_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3078,14 +3302,14 @@ static void m68k_op_andi_8_pi7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PI_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3093,14 +3317,14 @@ static void m68k_op_andi_8_pd(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PD_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3108,14 +3332,14 @@ static void m68k_op_andi_8_pd7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PD_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3123,14 +3347,14 @@ static void m68k_op_andi_8_di(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_DI_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3138,14 +3362,14 @@ static void m68k_op_andi_8_ix(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_IX_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3153,14 +3377,14 @@ static void m68k_op_andi_8_aw(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AW_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3168,14 +3392,14 @@ static void m68k_op_andi_8_al(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AL_8();
-	uint res = src & m68ki_read_8(ea);
+	uint res = src & m68ki_rmw_read(ea,1);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 }
 
 
@@ -3193,14 +3417,14 @@ static void m68k_op_andi_16_ai(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_AI_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3208,14 +3432,14 @@ static void m68k_op_andi_16_pi(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PI_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3223,14 +3447,14 @@ static void m68k_op_andi_16_pd(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PD_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3238,14 +3462,14 @@ static void m68k_op_andi_16_di(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_DI_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3253,14 +3477,14 @@ static void m68k_op_andi_16_ix(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_IX_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3268,14 +3492,14 @@ static void m68k_op_andi_16_aw(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AW_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3283,14 +3507,14 @@ static void m68k_op_andi_16_al(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AL_16();
-	uint res = src & m68ki_read_16(ea);
+	uint res = src & m68ki_rmw_read(ea,2);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 }
 
 
@@ -3308,14 +3532,14 @@ static void m68k_op_andi_32_ai(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_AI_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3323,14 +3547,14 @@ static void m68k_op_andi_32_pi(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PI_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3338,14 +3562,14 @@ static void m68k_op_andi_32_pd(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PD_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3353,14 +3577,14 @@ static void m68k_op_andi_32_di(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_DI_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3368,14 +3592,14 @@ static void m68k_op_andi_32_ix(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_IX_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3383,14 +3607,14 @@ static void m68k_op_andi_32_aw(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AW_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3398,14 +3622,14 @@ static void m68k_op_andi_32_al(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AL_32();
-	uint res = src & m68ki_read_32(ea);
+	uint res = src & m68ki_rmw_read(ea,4);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
 	FLAG_C = CFLAG_CLEAR;
 	FLAG_V = VFLAG_CLEAR;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 }
 
 
@@ -3653,13 +3877,13 @@ static void m68k_op_asr_32_r(void)
 static void m68k_op_asr_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3671,13 +3895,13 @@ static void m68k_op_asr_16_ai(void)
 static void m68k_op_asr_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3689,13 +3913,13 @@ static void m68k_op_asr_16_pi(void)
 static void m68k_op_asr_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3707,13 +3931,13 @@ static void m68k_op_asr_16_pd(void)
 static void m68k_op_asr_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3725,13 +3949,13 @@ static void m68k_op_asr_16_di(void)
 static void m68k_op_asr_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3743,13 +3967,13 @@ static void m68k_op_asr_16_ix(void)
 static void m68k_op_asr_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3761,13 +3985,13 @@ static void m68k_op_asr_16_aw(void)
 static void m68k_op_asr_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
 	if(GET_MSB_16(src))
 		res |= 0x8000;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3950,10 +4174,10 @@ static void m68k_op_asl_32_r(void)
 static void m68k_op_asl_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3966,10 +4190,10 @@ static void m68k_op_asl_16_ai(void)
 static void m68k_op_asl_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3982,10 +4206,10 @@ static void m68k_op_asl_16_pi(void)
 static void m68k_op_asl_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -3998,10 +4222,10 @@ static void m68k_op_asl_16_pd(void)
 static void m68k_op_asl_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -4014,10 +4238,10 @@ static void m68k_op_asl_16_di(void)
 static void m68k_op_asl_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -4030,10 +4254,10 @@ static void m68k_op_asl_16_ix(void)
 static void m68k_op_asl_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -4046,10 +4270,10 @@ static void m68k_op_asl_16_aw(void)
 static void m68k_op_asl_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -4842,99 +5066,99 @@ static void m68k_op_bchg_32_r_d(void)
 static void m68k_op_bchg_8_r_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
 static void m68k_op_bchg_8_r_al(void)
 {
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -4952,10 +5176,10 @@ static void m68k_op_bchg_8_s_ai(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -4963,10 +5187,10 @@ static void m68k_op_bchg_8_s_pi(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -4974,10 +5198,10 @@ static void m68k_op_bchg_8_s_pi7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -4985,10 +5209,10 @@ static void m68k_op_bchg_8_s_pd(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -4996,10 +5220,10 @@ static void m68k_op_bchg_8_s_pd7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -5007,10 +5231,10 @@ static void m68k_op_bchg_8_s_di(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -5018,10 +5242,10 @@ static void m68k_op_bchg_8_s_ix(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -5029,10 +5253,10 @@ static void m68k_op_bchg_8_s_aw(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -5040,10 +5264,10 @@ static void m68k_op_bchg_8_s_al(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src ^ mask);
+	m68ki_rmw_write(ea,1, src ^ mask);
 }
 
 
@@ -5060,99 +5284,99 @@ static void m68k_op_bclr_32_r_d(void)
 static void m68k_op_bclr_8_r_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
 static void m68k_op_bclr_8_r_al(void)
 {
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5170,10 +5394,10 @@ static void m68k_op_bclr_8_s_ai(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5181,10 +5405,10 @@ static void m68k_op_bclr_8_s_pi(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5192,10 +5416,10 @@ static void m68k_op_bclr_8_s_pi7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5203,10 +5427,10 @@ static void m68k_op_bclr_8_s_pd(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5214,10 +5438,10 @@ static void m68k_op_bclr_8_s_pd7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5225,10 +5449,10 @@ static void m68k_op_bclr_8_s_di(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5236,10 +5460,10 @@ static void m68k_op_bclr_8_s_ix(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5247,10 +5471,10 @@ static void m68k_op_bclr_8_s_aw(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5258,10 +5482,10 @@ static void m68k_op_bclr_8_s_al(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src & ~mask);
+	m68ki_rmw_write(ea,1, src & ~mask);
 }
 
 
@@ -5313,6 +5537,8 @@ static void m68k_op_bfchg_32_ai(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_AI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -5368,6 +5594,8 @@ static void m68k_op_bfchg_32_di(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_DI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5421,6 +5649,8 @@ static void m68k_op_bfchg_32_ix(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_IX_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -5476,6 +5706,8 @@ static void m68k_op_bfchg_32_aw(void)
 		uint mask_byte = 0;
 		uint ea = EA_AW_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5529,6 +5761,8 @@ static void m68k_op_bfchg_32_al(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AL_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -5621,6 +5855,8 @@ static void m68k_op_bfclr_32_ai(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5674,6 +5910,8 @@ static void m68k_op_bfclr_32_di(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -5729,6 +5967,8 @@ static void m68k_op_bfclr_32_ix(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5783,6 +6023,8 @@ static void m68k_op_bfclr_32_aw(void)
 		uint mask_byte = 0;
 		uint ea = EA_AW_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5836,6 +6078,8 @@ static void m68k_op_bfclr_32_al(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AL_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -5921,6 +6165,8 @@ static void m68k_op_bfexts_32_ai(void)
 		uint data;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -5968,6 +6214,8 @@ static void m68k_op_bfexts_32_di(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6017,6 +6265,8 @@ static void m68k_op_bfexts_32_ix(void)
 		uint data;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6064,6 +6314,8 @@ static void m68k_op_bfexts_32_aw(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_AW_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6113,6 +6365,8 @@ static void m68k_op_bfexts_32_al(void)
 		uint data;
 		uint ea = EA_AL_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6161,6 +6415,8 @@ static void m68k_op_bfexts_32_pcdi(void)
 		uint data;
 		uint ea = EA_PCDI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6208,6 +6464,8 @@ static void m68k_op_bfexts_32_pcix(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_PCIX_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6291,6 +6549,8 @@ static void m68k_op_bfextu_32_ai(void)
 		uint data;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 		offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6337,6 +6597,8 @@ static void m68k_op_bfextu_32_di(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6385,6 +6647,8 @@ static void m68k_op_bfextu_32_ix(void)
 		uint data;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 		offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6431,6 +6695,8 @@ static void m68k_op_bfextu_32_aw(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_AW_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6479,6 +6745,8 @@ static void m68k_op_bfextu_32_al(void)
 		uint data;
 		uint ea = EA_AL_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 		offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6526,6 +6794,8 @@ static void m68k_op_bfextu_32_pcdi(void)
 		uint data;
 		uint ea = EA_PCDI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 		offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6572,6 +6842,8 @@ static void m68k_op_bfextu_32_pcix(void)
 		uint width = word2;
 		uint data;
 		uint ea = EA_PCIX_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6660,6 +6932,8 @@ static void m68k_op_bfffo_32_ai(void)
 		uint bit;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6711,6 +6985,8 @@ static void m68k_op_bfffo_32_di(void)
 		uint data;
 		uint bit;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6764,6 +7040,8 @@ static void m68k_op_bfffo_32_ix(void)
 		uint bit;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6815,6 +7093,8 @@ static void m68k_op_bfffo_32_aw(void)
 		uint data;
 		uint bit;
 		uint ea = EA_AW_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -6868,6 +7148,8 @@ static void m68k_op_bfffo_32_al(void)
 		uint bit;
 		uint ea = EA_AL_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6920,6 +7202,8 @@ static void m68k_op_bfffo_32_pcdi(void)
 		uint bit;
 		uint ea = EA_PCDI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -6971,6 +7255,8 @@ static void m68k_op_bfffo_32_pcix(void)
 		uint data;
 		uint bit;
 		uint ea = EA_PCIX_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -7071,6 +7357,8 @@ static void m68k_op_bfins_32_ai(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7131,6 +7419,8 @@ static void m68k_op_bfins_32_di(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -7193,6 +7483,8 @@ static void m68k_op_bfins_32_ix(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7254,6 +7546,8 @@ static void m68k_op_bfins_32_aw(void)
 		uint mask_byte = 0;
 		uint ea = EA_AW_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7314,6 +7608,8 @@ static void m68k_op_bfins_32_al(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AL_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -7410,6 +7706,8 @@ static void m68k_op_bfset_32_ai(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7464,6 +7762,8 @@ static void m68k_op_bfset_32_di(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -7520,6 +7820,8 @@ static void m68k_op_bfset_32_ix(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7575,6 +7877,8 @@ static void m68k_op_bfset_32_aw(void)
 		uint mask_byte = 0;
 		uint ea = EA_AW_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7629,6 +7933,8 @@ static void m68k_op_bfset_32_al(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AL_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 
 		if(BIT_B(word2))
@@ -7720,6 +8026,8 @@ static void m68k_op_bftst_32_ai(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_AI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
 		if(BIT_5(word2))
@@ -7770,6 +8078,8 @@ static void m68k_op_bftst_32_di(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AY_DI_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7822,6 +8132,8 @@ static void m68k_op_bftst_32_ix(void)
 		uint mask_byte = 0;
 		uint ea = EA_AY_IX_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
 		if(BIT_5(word2))
@@ -7872,6 +8184,8 @@ static void m68k_op_bftst_32_aw(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_AW_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -7924,6 +8238,8 @@ static void m68k_op_bftst_32_al(void)
 		uint mask_byte = 0;
 		uint ea = EA_AL_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
 		if(BIT_5(word2))
@@ -7975,6 +8291,8 @@ static void m68k_op_bftst_32_pcdi(void)
 		uint mask_byte = 0;
 		uint ea = EA_PCDI_8();
 
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
+
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
 		if(BIT_5(word2))
@@ -8025,6 +8343,8 @@ static void m68k_op_bftst_32_pcix(void)
 		uint data_byte = 0;
 		uint mask_byte = 0;
 		uint ea = EA_PCIX_8();
+
+		if(m68ki_060_bitfield_memory(word2,ea)) return;
 
 		if(BIT_B(word2))
 			offset = MAKE_INT_32(REG_D[offset&7]);
@@ -8128,99 +8448,99 @@ static void m68k_op_bset_32_r_d(void)
 static void m68k_op_bset_8_r_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
 static void m68k_op_bset_8_r_al(void)
 {
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint mask = 1 << (DX & 7);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8238,10 +8558,10 @@ static void m68k_op_bset_8_s_ai(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8249,10 +8569,10 @@ static void m68k_op_bset_8_s_pi(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8260,10 +8580,10 @@ static void m68k_op_bset_8_s_pi7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8271,10 +8591,10 @@ static void m68k_op_bset_8_s_pd(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8282,10 +8602,10 @@ static void m68k_op_bset_8_s_pd7(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8293,10 +8613,10 @@ static void m68k_op_bset_8_s_di(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8304,10 +8624,10 @@ static void m68k_op_bset_8_s_ix(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8315,10 +8635,10 @@ static void m68k_op_bset_8_s_aw(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8326,10 +8646,10 @@ static void m68k_op_bset_8_s_al(void)
 {
 	uint mask = 1 << (OPER_I_8() & 7);
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 
 	FLAG_Z = src & mask;
-	m68ki_write_8(ea, src | mask);
+	m68ki_rmw_write(ea,1, src | mask);
 }
 
 
@@ -8661,7 +8981,7 @@ static void m68k_op_cas_8_ai(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_AI_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8672,11 +8992,14 @@ static void m68k_op_cas_8_ai(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8690,7 +9013,7 @@ static void m68k_op_cas_8_pi(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PI_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8701,11 +9024,14 @@ static void m68k_op_cas_8_pi(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8719,7 +9045,7 @@ static void m68k_op_cas_8_pi7(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_A7_PI_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8730,11 +9056,14 @@ static void m68k_op_cas_8_pi7(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8748,7 +9077,7 @@ static void m68k_op_cas_8_pd(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PD_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8759,11 +9088,14 @@ static void m68k_op_cas_8_pd(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8777,7 +9109,7 @@ static void m68k_op_cas_8_pd7(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_A7_PD_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8788,11 +9120,14 @@ static void m68k_op_cas_8_pd7(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8806,7 +9141,7 @@ static void m68k_op_cas_8_di(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_DI_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8817,11 +9152,14 @@ static void m68k_op_cas_8_di(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8835,7 +9173,7 @@ static void m68k_op_cas_8_ix(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_IX_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8846,11 +9184,14 @@ static void m68k_op_cas_8_ix(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8864,7 +9205,7 @@ static void m68k_op_cas_8_aw(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AW_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8875,11 +9216,14 @@ static void m68k_op_cas_8_aw(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8893,7 +9237,7 @@ static void m68k_op_cas_8_al(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AL_8();
-		uint dest = m68ki_read_8(ea);
+		uint dest = m68ki_lrmw_read(ea,1);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_8(*compare);
 
@@ -8904,11 +9248,14 @@ static void m68k_op_cas_8_al(void)
 		FLAG_C = CFLAG_8(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,1, dest);
 			*compare = MASK_OUT_BELOW_8(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_8(ea, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,1, MASK_OUT_ABOVE_8(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8922,9 +9269,10 @@ static void m68k_op_cas_16_ai(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_AI_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -8933,11 +9281,14 @@ static void m68k_op_cas_16_ai(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8951,9 +9302,10 @@ static void m68k_op_cas_16_pi(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PI_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -8962,11 +9314,14 @@ static void m68k_op_cas_16_pi(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -8980,9 +9335,10 @@ static void m68k_op_cas_16_pd(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PD_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -8991,11 +9347,14 @@ static void m68k_op_cas_16_pd(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -9009,9 +9368,10 @@ static void m68k_op_cas_16_di(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_DI_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -9020,11 +9380,14 @@ static void m68k_op_cas_16_di(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -9038,9 +9401,10 @@ static void m68k_op_cas_16_ix(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_IX_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -9049,11 +9413,14 @@ static void m68k_op_cas_16_ix(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -9067,9 +9434,10 @@ static void m68k_op_cas_16_aw(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AW_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -9078,11 +9446,14 @@ static void m68k_op_cas_16_aw(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -9096,9 +9467,10 @@ static void m68k_op_cas_16_al(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AL_16();
-		uint dest = m68ki_read_16(ea);
+		uint dest = m68ki_lrmw_read(ea,2);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - MASK_OUT_ABOVE_16(*compare);
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 1)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_16(res);
@@ -9107,11 +9479,14 @@ static void m68k_op_cas_16_al(void)
 		FLAG_C = CFLAG_16(res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,2, dest);
 			*compare = MASK_OUT_BELOW_16(*compare) | dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
+			m68ki_lrmw_write(ea,2, MASK_OUT_ABOVE_16(REG_D[(word2 >> 6) & 7]));
 		}
 		return;
 	}
@@ -9125,9 +9500,10 @@ static void m68k_op_cas_32_ai(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_AI_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9136,11 +9512,14 @@ static void m68k_op_cas_32_ai(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9154,9 +9533,10 @@ static void m68k_op_cas_32_pi(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PI_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9165,11 +9545,14 @@ static void m68k_op_cas_32_pi(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9183,9 +9566,10 @@ static void m68k_op_cas_32_pd(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_PD_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9194,11 +9578,14 @@ static void m68k_op_cas_32_pd(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9212,9 +9599,10 @@ static void m68k_op_cas_32_di(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_DI_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9223,11 +9611,14 @@ static void m68k_op_cas_32_di(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9241,9 +9632,10 @@ static void m68k_op_cas_32_ix(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AY_IX_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9252,11 +9644,14 @@ static void m68k_op_cas_32_ix(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9270,9 +9665,10 @@ static void m68k_op_cas_32_aw(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AW_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9281,11 +9677,14 @@ static void m68k_op_cas_32_aw(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9299,9 +9698,10 @@ static void m68k_op_cas_32_al(void)
 	{
 		uint word2 = OPER_I_16();
 		uint ea = EA_AL_32();
-		uint dest = m68ki_read_32(ea);
+		uint dest = m68ki_lrmw_read(ea,4);
 		uint* compare = &REG_D[word2 & 7];
 		uint res = dest - *compare;
+		if(CPU_TYPE_IS_060(CPU_TYPE) && (ea & 3)) { m68ki_060_unimplemented_integer(); return; }
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		FLAG_N = NFLAG_32(res);
@@ -9310,11 +9710,14 @@ static void m68k_op_cas_32_al(void)
 		FLAG_C = CFLAG_SUB_32(*compare, dest, res);
 
 		if(COND_NE())
+		{
+			if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_lrmw_write(ea,4, dest);
 			*compare = dest;
+		}
 		else
 		{
 			USE_CYCLES(3);
-			m68ki_write_32(ea, REG_D[(word2 >> 6) & 7]);
+			m68ki_lrmw_write(ea,4, REG_D[(word2 >> 6) & 7]);
 		}
 		return;
 	}
@@ -9324,16 +9727,17 @@ static void m68k_op_cas_32_al(void)
 
 static void m68k_op_cas2_16(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_32();
 		uint* compare1 = &REG_D[(word2 >> 16) & 7];
 		uint ea1 = REG_DA[(word2 >> 28) & 15];
-		uint dest1 = m68ki_read_16(ea1);
+		uint dest1 = m68ki_lrmw_read(ea1,2);
 		uint res1 = dest1 - MASK_OUT_ABOVE_16(*compare1);
 		uint* compare2 = &REG_D[word2 & 7];
 		uint ea2 = REG_DA[(word2 >> 12) & 15];
-		uint dest2 = m68ki_read_16(ea2);
+		uint dest2 = m68ki_lrmw_read(ea2,2);
 		uint res2;
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
@@ -9354,8 +9758,8 @@ static void m68k_op_cas2_16(void)
 			if(COND_EQ())
 			{
 				USE_CYCLES(3);
-				m68ki_write_16(ea1, REG_D[(word2 >> 22) & 7]);
-				m68ki_write_16(ea2, REG_D[(word2 >> 6) & 7]);
+				m68ki_lrmw_write(ea1,2, REG_D[(word2 >> 22) & 7]);
+				m68ki_lrmw_write(ea2,2, REG_D[(word2 >> 6) & 7]);
 				return;
 			}
 		}
@@ -9369,16 +9773,17 @@ static void m68k_op_cas2_16(void)
 
 static void m68k_op_cas2_32(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_32();
 		uint* compare1 = &REG_D[(word2 >> 16) & 7];
 		uint ea1 = REG_DA[(word2 >> 28) & 15];
-		uint dest1 = m68ki_read_32(ea1);
+		uint dest1 = m68ki_lrmw_read(ea1,4);
 		uint res1 = dest1 - *compare1;
 		uint* compare2 = &REG_D[word2 & 7];
 		uint ea2 = REG_DA[(word2 >> 12) & 15];
-		uint dest2 = m68ki_read_32(ea2);
+		uint dest2 = m68ki_lrmw_read(ea2,4);
 		uint res2;
 
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
@@ -9399,8 +9804,8 @@ static void m68k_op_cas2_32(void)
 			if(COND_EQ())
 			{
 				USE_CYCLES(3);
-				m68ki_write_32(ea1, REG_D[(word2 >> 22) & 7]);
-				m68ki_write_32(ea2, REG_D[(word2 >> 6) & 7]);
+				m68ki_lrmw_write(ea1,4, REG_D[(word2 >> 22) & 7]);
+				m68ki_lrmw_write(ea2,4, REG_D[(word2 >> 6) & 7]);
 				return;
 			}
 		}
@@ -9417,9 +9822,13 @@ static void m68k_op_chk_16_d(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(DY);
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9435,9 +9844,13 @@ static void m68k_op_chk_16_ai(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AY_AI_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9453,9 +9866,13 @@ static void m68k_op_chk_16_pi(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AY_PI_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9471,9 +9888,13 @@ static void m68k_op_chk_16_pd(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AY_PD_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9489,9 +9910,13 @@ static void m68k_op_chk_16_di(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AY_DI_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9507,9 +9932,13 @@ static void m68k_op_chk_16_ix(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AY_IX_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9525,9 +9954,13 @@ static void m68k_op_chk_16_aw(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AW_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9543,9 +9976,13 @@ static void m68k_op_chk_16_al(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_AL_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9561,9 +9998,13 @@ static void m68k_op_chk_16_pcdi(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_PCDI_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9579,9 +10020,13 @@ static void m68k_op_chk_16_pcix(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_PCIX_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9597,9 +10042,13 @@ static void m68k_op_chk_16_i(void)
 	sint src = MAKE_INT_16(DX);
 	sint bound = MAKE_INT_16(OPER_I_16());
 
-	FLAG_Z = ZFLAG_16(src); /* Undocumented */
-	FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-	FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+	if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+	else
+	{
+	    FLAG_Z = ZFLAG_16(src); /* Legacy undocumented flags. */
+	    FLAG_V = VFLAG_CLEAR;
+	    FLAG_C = CFLAG_CLEAR;
+	}
 
 	if(src >= 0 && src <= bound)
 	{
@@ -9617,9 +10066,13 @@ static void m68k_op_chk_32_d(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(DY);
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9640,9 +10093,13 @@ static void m68k_op_chk_32_ai(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AY_AI_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9663,9 +10120,13 @@ static void m68k_op_chk_32_pi(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AY_PI_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9686,9 +10147,13 @@ static void m68k_op_chk_32_pd(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AY_PD_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9709,9 +10174,13 @@ static void m68k_op_chk_32_di(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AY_DI_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9732,9 +10201,13 @@ static void m68k_op_chk_32_ix(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AY_IX_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9755,9 +10228,13 @@ static void m68k_op_chk_32_aw(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AW_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9778,9 +10255,13 @@ static void m68k_op_chk_32_al(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_AL_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9801,9 +10282,13 @@ static void m68k_op_chk_32_pcdi(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_PCDI_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9824,9 +10309,13 @@ static void m68k_op_chk_32_pcix(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_PCIX_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9847,9 +10336,13 @@ static void m68k_op_chk_32_i(void)
 		sint src = MAKE_INT_32(DX);
 		sint bound = MAKE_INT_32(OPER_I_32());
 
-		FLAG_Z = ZFLAG_32(src); /* Undocumented */
-		FLAG_V = VFLAG_CLEAR;   /* Undocumented */
-		FLAG_C = CFLAG_CLEAR;   /* Undocumented */
+		if(CPU_TYPE_IS_060(CPU_TYPE)) FLAG_N = NFLAG_CLEAR;
+		else
+		{
+		    FLAG_Z = ZFLAG_32(src); /* Legacy undocumented flags. */
+		    FLAG_V = VFLAG_CLEAR;
+		    FLAG_C = CFLAG_CLEAR;
+		}
 
 		if(src >= 0 && src <= bound)
 		{
@@ -9865,6 +10358,7 @@ static void m68k_op_chk_32_i(void)
 
 static void m68k_op_chk2cmp2_8_pcdi(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -9892,6 +10386,7 @@ static void m68k_op_chk2cmp2_8_pcdi(void)
 
 static void m68k_op_chk2cmp2_8_pcix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -9917,6 +10412,7 @@ static void m68k_op_chk2cmp2_8_pcix(void)
 
 static void m68k_op_chk2cmp2_8_ai(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -9942,6 +10438,7 @@ static void m68k_op_chk2cmp2_8_ai(void)
 
 static void m68k_op_chk2cmp2_8_di(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -9967,6 +10464,7 @@ static void m68k_op_chk2cmp2_8_di(void)
 
 static void m68k_op_chk2cmp2_8_ix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -9992,6 +10490,7 @@ static void m68k_op_chk2cmp2_8_ix(void)
 
 static void m68k_op_chk2cmp2_8_aw(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10017,6 +10516,7 @@ static void m68k_op_chk2cmp2_8_aw(void)
 
 static void m68k_op_chk2cmp2_8_al(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10042,6 +10542,7 @@ static void m68k_op_chk2cmp2_8_al(void)
 
 static void m68k_op_chk2cmp2_16_pcdi(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10066,6 +10567,7 @@ static void m68k_op_chk2cmp2_16_pcdi(void)
 
 static void m68k_op_chk2cmp2_16_pcix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10090,6 +10592,7 @@ static void m68k_op_chk2cmp2_16_pcix(void)
 
 static void m68k_op_chk2cmp2_16_ai(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10114,6 +10617,7 @@ static void m68k_op_chk2cmp2_16_ai(void)
 
 static void m68k_op_chk2cmp2_16_di(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10138,6 +10642,7 @@ static void m68k_op_chk2cmp2_16_di(void)
 
 static void m68k_op_chk2cmp2_16_ix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10162,6 +10667,7 @@ static void m68k_op_chk2cmp2_16_ix(void)
 
 static void m68k_op_chk2cmp2_16_aw(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10186,6 +10692,7 @@ static void m68k_op_chk2cmp2_16_aw(void)
 
 static void m68k_op_chk2cmp2_16_al(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10210,6 +10717,7 @@ static void m68k_op_chk2cmp2_16_al(void)
 
 static void m68k_op_chk2cmp2_32_pcdi(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10232,6 +10740,7 @@ static void m68k_op_chk2cmp2_32_pcdi(void)
 
 static void m68k_op_chk2cmp2_32_pcix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		uint word2 = OPER_I_16();
@@ -10254,6 +10763,7 @@ static void m68k_op_chk2cmp2_32_pcix(void)
 
 static void m68k_op_chk2cmp2_32_ai(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{   
 		uint word2 = OPER_I_16();
@@ -10277,6 +10787,7 @@ static void m68k_op_chk2cmp2_32_ai(void)
 
 static void m68k_op_chk2cmp2_32_di(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{   
 		uint word2 = OPER_I_16();
@@ -10300,6 +10811,7 @@ static void m68k_op_chk2cmp2_32_di(void)
 
 static void m68k_op_chk2cmp2_32_ix(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{   
 		uint word2 = OPER_I_16();
@@ -10323,6 +10835,7 @@ static void m68k_op_chk2cmp2_32_ix(void)
 
 static void m68k_op_chk2cmp2_32_aw(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{   
 		uint word2 = OPER_I_16();
@@ -10346,6 +10859,7 @@ static void m68k_op_chk2cmp2_32_aw(void)
 
 static void m68k_op_chk2cmp2_32_al(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{   
 		uint word2 = OPER_I_16();
@@ -11973,7 +12487,7 @@ static void m68k_op_cmpm_32(void)
 
 static void m68k_op_cpbcc_32(void)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !m68ki_cp_id_is_reserved())
 		return;
 	m68ki_exception_1111();
 }
@@ -11981,7 +12495,7 @@ static void m68k_op_cpbcc_32(void)
 
 static void m68k_op_cpdbcc_32(void)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !m68ki_cp_id_is_reserved())
 		return;
 	m68ki_exception_1111();
 }
@@ -11989,7 +12503,7 @@ static void m68k_op_cpdbcc_32(void)
 
 static void m68k_op_cpgen_32(void)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !m68ki_cp_id_is_reserved())
 		return;
 	m68ki_exception_1111();
 }
@@ -11997,7 +12511,7 @@ static void m68k_op_cpgen_32(void)
 
 static void m68k_op_cpscc_32(void)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !m68ki_cp_id_is_reserved())
 		return;
 	m68ki_exception_1111();
 }
@@ -12005,7 +12519,7 @@ static void m68k_op_cpscc_32(void)
 
 static void m68k_op_cptrapcc_32(void)
 {
-	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+	if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !m68ki_cp_id_is_reserved())
 	{
         // JFF: unsupported, but at least if the trap doesn't occur, app should still work, so at least PC increase is correct
         REG_PC += 4;  
@@ -13107,6 +13621,7 @@ static void m68k_op_divl_32_d(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -13180,6 +13695,7 @@ static void m68k_op_divl_32_d(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -13318,6 +13834,7 @@ static void m68k_op_divl_32_ai(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -13391,6 +13908,7 @@ static void m68k_op_divl_32_ai(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -13529,6 +14047,7 @@ static void m68k_op_divl_32_pi(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -13602,6 +14121,7 @@ static void m68k_op_divl_32_pi(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -13740,6 +14260,7 @@ static void m68k_op_divl_32_pd(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -13813,6 +14334,7 @@ static void m68k_op_divl_32_pd(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -13951,6 +14473,7 @@ static void m68k_op_divl_32_di(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -14024,6 +14547,7 @@ static void m68k_op_divl_32_di(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -14162,6 +14686,7 @@ static void m68k_op_divl_32_ix(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -14235,6 +14760,7 @@ static void m68k_op_divl_32_ix(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -14373,6 +14899,7 @@ static void m68k_op_divl_32_aw(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -14446,6 +14973,7 @@ static void m68k_op_divl_32_aw(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -14584,6 +15112,7 @@ static void m68k_op_divl_32_al(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -14657,6 +15186,7 @@ static void m68k_op_divl_32_al(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -14795,6 +15325,7 @@ static void m68k_op_divl_32_pcdi(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -14868,6 +15399,7 @@ static void m68k_op_divl_32_pcdi(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -15006,6 +15538,7 @@ static void m68k_op_divl_32_pcix(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -15079,6 +15612,7 @@ static void m68k_op_divl_32_pcix(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -15217,6 +15751,7 @@ static void m68k_op_divl_32_i(void)
 		uint64 quotient  = 0;
 		uint64 remainder = 0;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			if(BIT_A(word2))	/* 64 bit */
@@ -15290,6 +15825,7 @@ static void m68k_op_divl_32_i(void)
 		sint i;
 		uint overflow;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_060_divl_special(word2, (uint32)divisor)) return;
 		if(divisor != 0)
 		{
 			/* quad / long : long quotient, long remainder */
@@ -15430,9 +15966,9 @@ static void m68k_op_eor_8_d(void)
 static void m68k_op_eor_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15444,9 +15980,9 @@ static void m68k_op_eor_8_ai(void)
 static void m68k_op_eor_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15458,9 +15994,9 @@ static void m68k_op_eor_8_pi(void)
 static void m68k_op_eor_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15472,9 +16008,9 @@ static void m68k_op_eor_8_pi7(void)
 static void m68k_op_eor_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15486,9 +16022,9 @@ static void m68k_op_eor_8_pd(void)
 static void m68k_op_eor_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15500,9 +16036,9 @@ static void m68k_op_eor_8_pd7(void)
 static void m68k_op_eor_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15514,9 +16050,9 @@ static void m68k_op_eor_8_di(void)
 static void m68k_op_eor_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15528,9 +16064,9 @@ static void m68k_op_eor_8_ix(void)
 static void m68k_op_eor_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15542,9 +16078,9 @@ static void m68k_op_eor_8_aw(void)
 static void m68k_op_eor_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX ^ m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15567,9 +16103,9 @@ static void m68k_op_eor_16_d(void)
 static void m68k_op_eor_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15581,9 +16117,9 @@ static void m68k_op_eor_16_ai(void)
 static void m68k_op_eor_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15595,9 +16131,9 @@ static void m68k_op_eor_16_pi(void)
 static void m68k_op_eor_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15609,9 +16145,9 @@ static void m68k_op_eor_16_pd(void)
 static void m68k_op_eor_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15623,9 +16159,9 @@ static void m68k_op_eor_16_di(void)
 static void m68k_op_eor_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15637,9 +16173,9 @@ static void m68k_op_eor_16_ix(void)
 static void m68k_op_eor_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15651,9 +16187,9 @@ static void m68k_op_eor_16_aw(void)
 static void m68k_op_eor_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX ^ m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15676,9 +16212,9 @@ static void m68k_op_eor_32_d(void)
 static void m68k_op_eor_32_ai(void)
 {
 	uint ea = EA_AY_AI_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15690,9 +16226,9 @@ static void m68k_op_eor_32_ai(void)
 static void m68k_op_eor_32_pi(void)
 {
 	uint ea = EA_AY_PI_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15704,9 +16240,9 @@ static void m68k_op_eor_32_pi(void)
 static void m68k_op_eor_32_pd(void)
 {
 	uint ea = EA_AY_PD_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15718,9 +16254,9 @@ static void m68k_op_eor_32_pd(void)
 static void m68k_op_eor_32_di(void)
 {
 	uint ea = EA_AY_DI_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15732,9 +16268,9 @@ static void m68k_op_eor_32_di(void)
 static void m68k_op_eor_32_ix(void)
 {
 	uint ea = EA_AY_IX_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15746,9 +16282,9 @@ static void m68k_op_eor_32_ix(void)
 static void m68k_op_eor_32_aw(void)
 {
 	uint ea = EA_AW_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15760,9 +16296,9 @@ static void m68k_op_eor_32_aw(void)
 static void m68k_op_eor_32_al(void)
 {
 	uint ea = EA_AL_32();
-	uint res = DX ^ m68ki_read_32(ea);
+	uint res = DX ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -15786,9 +16322,9 @@ static void m68k_op_eori_8_ai(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_AI_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15801,9 +16337,9 @@ static void m68k_op_eori_8_pi(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PI_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15816,9 +16352,9 @@ static void m68k_op_eori_8_pi7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PI_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15831,9 +16367,9 @@ static void m68k_op_eori_8_pd(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PD_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15846,9 +16382,9 @@ static void m68k_op_eori_8_pd7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PD_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15861,9 +16397,9 @@ static void m68k_op_eori_8_di(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_DI_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15876,9 +16412,9 @@ static void m68k_op_eori_8_ix(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_IX_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15891,9 +16427,9 @@ static void m68k_op_eori_8_aw(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AW_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15906,9 +16442,9 @@ static void m68k_op_eori_8_al(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AL_8();
-	uint res = src ^ m68ki_read_8(ea);
+	uint res = src ^ m68ki_rmw_read(ea,1);
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -15932,9 +16468,9 @@ static void m68k_op_eori_16_ai(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_AI_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15947,9 +16483,9 @@ static void m68k_op_eori_16_pi(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PI_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15962,9 +16498,9 @@ static void m68k_op_eori_16_pd(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PD_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15977,9 +16513,9 @@ static void m68k_op_eori_16_di(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_DI_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -15992,9 +16528,9 @@ static void m68k_op_eori_16_ix(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_IX_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16007,9 +16543,9 @@ static void m68k_op_eori_16_aw(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AW_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16022,9 +16558,9 @@ static void m68k_op_eori_16_al(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AL_16();
-	uint res = src ^ m68ki_read_16(ea);
+	uint res = src ^ m68ki_rmw_read(ea,2);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16048,9 +16584,9 @@ static void m68k_op_eori_32_ai(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_AI_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16063,9 +16599,9 @@ static void m68k_op_eori_32_pi(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PI_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16078,9 +16614,9 @@ static void m68k_op_eori_32_pd(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PD_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16093,9 +16629,9 @@ static void m68k_op_eori_32_di(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_DI_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16108,9 +16644,9 @@ static void m68k_op_eori_32_ix(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_IX_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16123,9 +16659,9 @@ static void m68k_op_eori_32_aw(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AW_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16138,9 +16674,9 @@ static void m68k_op_eori_32_al(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AL_32();
-	uint res = src ^ m68ki_read_32(ea);
+	uint res = src ^ m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -16241,6 +16777,20 @@ static void m68k_op_extb_32(void)
 	m68ki_exception_illegal();
 }
 
+
+#if M68K_EMULATE_060
+static void m68k_op_060_halt(void)
+{
+    if(!FLAG_S) { m68ki_exception_privilege_violation(); return; }
+    CPU_STOPPED |= STOP_LEVEL_HALT;
+    USE_ALL_CYCLES();
+}
+
+static void m68k_op_060_pulse(void)
+{
+    /* Debug PULSE output pin is not connected in this machine. */
+}
+#endif
 
 static void m68k_op_illegal(void)
 {
@@ -16632,10 +17182,10 @@ static void m68k_op_lsr_32_r(void)
 static void m68k_op_lsr_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16647,10 +17197,10 @@ static void m68k_op_lsr_16_ai(void)
 static void m68k_op_lsr_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16662,10 +17212,10 @@ static void m68k_op_lsr_16_pi(void)
 static void m68k_op_lsr_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16677,10 +17227,10 @@ static void m68k_op_lsr_16_pd(void)
 static void m68k_op_lsr_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16692,10 +17242,10 @@ static void m68k_op_lsr_16_di(void)
 static void m68k_op_lsr_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16707,10 +17257,10 @@ static void m68k_op_lsr_16_ix(void)
 static void m68k_op_lsr_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16722,10 +17272,10 @@ static void m68k_op_lsr_16_aw(void)
 static void m68k_op_lsr_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = src >> 1;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_CLEAR;
 	FLAG_Z = res;
@@ -16904,10 +17454,10 @@ static void m68k_op_lsl_32_r(void)
 static void m68k_op_lsl_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16919,10 +17469,10 @@ static void m68k_op_lsl_16_ai(void)
 static void m68k_op_lsl_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16934,10 +17484,10 @@ static void m68k_op_lsl_16_pi(void)
 static void m68k_op_lsl_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16949,10 +17499,10 @@ static void m68k_op_lsl_16_pd(void)
 static void m68k_op_lsl_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16964,10 +17514,10 @@ static void m68k_op_lsl_16_di(void)
 static void m68k_op_lsl_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16979,10 +17529,10 @@ static void m68k_op_lsl_16_ix(void)
 static void m68k_op_lsl_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -16994,10 +17544,10 @@ static void m68k_op_lsl_16_aw(void)
 static void m68k_op_lsl_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(src << 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -20679,8 +21229,7 @@ static void m68k_op_move_32_pd_d(void)
 	uint res = DY;
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20694,8 +21243,7 @@ static void m68k_op_move_32_pd_a(void)
 	uint res = AY;
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20709,8 +21257,7 @@ static void m68k_op_move_32_pd_ai(void)
 	uint res = OPER_AY_AI_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20724,8 +21271,7 @@ static void m68k_op_move_32_pd_pi(void)
 	uint res = OPER_AY_PI_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20739,8 +21285,7 @@ static void m68k_op_move_32_pd_pd(void)
 	uint res = OPER_AY_PD_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20754,8 +21299,7 @@ static void m68k_op_move_32_pd_di(void)
 	uint res = OPER_AY_DI_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20769,8 +21313,7 @@ static void m68k_op_move_32_pd_ix(void)
 	uint res = OPER_AY_IX_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20784,8 +21327,7 @@ static void m68k_op_move_32_pd_aw(void)
 	uint res = OPER_AW_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20799,8 +21341,7 @@ static void m68k_op_move_32_pd_al(void)
 	uint res = OPER_AL_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20814,8 +21355,7 @@ static void m68k_op_move_32_pd_pcdi(void)
 	uint res = OPER_PCDI_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20829,8 +21369,7 @@ static void m68k_op_move_32_pd_pcix(void)
 	uint res = OPER_PCIX_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -20844,8 +21383,7 @@ static void m68k_op_move_32_pd_i(void)
 	uint res = OPER_I_32();
 	uint ea = EA_AX_PD_32();
 
-	m68ki_write_16(ea+2, res & 0xFFFF );
-	m68ki_write_16(ea, (res >> 16) & 0xFFFF );
+	m68ki_move_32_pd_write(ea,res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -22083,8 +22621,13 @@ static void m68k_op_move_32_tou(void)
 }
 
 
+#include "m68k060.h"
+
 static void m68k_op_movec_32_cr(void)
 {
+#if M68K_EMULATE_060
+	if (CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_movec(0); return; }
+#endif
 	if(CPU_TYPE_IS_010_PLUS(CPU_TYPE))
 	{
 		if(FLAG_S)
@@ -22113,8 +22656,8 @@ static void m68k_op_movec_32_cr(void)
 			case 0x801:			   /* VBR */
 				REG_DA[(word2 >> 12) & 15] = REG_VBR;
 				return;
-			case 0x802:			   /* CAAR */
-				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+			case 0x802:			   /* CAAR (020/030 only; removed on 040) */
+				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
 					REG_DA[(word2 >> 12) & 15] = REG_CAAR;
 					return;
@@ -22137,10 +22680,10 @@ static void m68k_op_movec_32_cr(void)
 				}
 				m68ki_exception_illegal();
 				return;
-			case 0x003:				/* TC */
+			case 0x003:				/* TC (040) */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_MMU_TC;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22148,7 +22691,7 @@ static void m68k_op_movec_32_cr(void)
 			case 0x004:				/* ITT0 */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_ITT0;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22156,7 +22699,7 @@ static void m68k_op_movec_32_cr(void)
 			case 0x005:				/* ITT1 */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_ITT1;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22164,7 +22707,7 @@ static void m68k_op_movec_32_cr(void)
 			case 0x006:				/* DTT0 */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_DTT0;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22172,15 +22715,15 @@ static void m68k_op_movec_32_cr(void)
 			case 0x007:				/* DTT1 */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_DTT1;
 					return;
 				}
 				m68ki_exception_illegal();
 				return;
-			case 0x805:				/* MMUSR */
+			case 0x805:				/* MMUSR (040) */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_MMU_SR_040;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22188,7 +22731,7 @@ static void m68k_op_movec_32_cr(void)
 			case 0x806:				/* URP */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_URP;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22196,7 +22739,7 @@ static void m68k_op_movec_32_cr(void)
 			case 0x807:				/* SRP */
 				if(CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DA[(word2 >> 12) & 15] = REG_SRP040;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22215,6 +22758,9 @@ static void m68k_op_movec_32_cr(void)
 
 static void m68k_op_movec_32_rc(void)
 {
+#if M68K_EMULATE_060
+	if (CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_movec(1); return; }
+#endif
 	if(CPU_TYPE_IS_010_PLUS(CPU_TYPE))
 	{
 		if(FLAG_S)
@@ -22257,8 +22803,8 @@ static void m68k_op_movec_32_rc(void)
 			case 0x801:			   /* VBR */
 				REG_VBR = REG_DA[(word2 >> 12) & 15];
 				return;
-			case 0x802:			   /* CAAR */
-				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+			case 0x802:			   /* CAAR (020/030 only; removed on 040) */
+				if(CPU_TYPE_IS_EC020_PLUS(CPU_TYPE) && !CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
 					REG_CAAR = REG_DA[(word2 >> 12) & 15];
 					return;
@@ -22292,10 +22838,11 @@ static void m68k_op_movec_32_rc(void)
 				}
 				m68ki_exception_illegal();
 				return;
-			case 0x003:			/* TC */
+			case 0x003:			/* TC (040). Bit15 enables translation (MAME). */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_MMU_TC = REG_DA[(word2 >> 12) & 15];
+					m68ki_cpu.pmmu_enabled = (REG_MMU_TC & 0x8000) ? 1 : 0;
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22303,7 +22850,7 @@ static void m68k_op_movec_32_rc(void)
 			case 0x004:			/* ITT0 */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_ITT0 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22311,7 +22858,7 @@ static void m68k_op_movec_32_rc(void)
 			case 0x005:			/* ITT1 */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_ITT1 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22319,7 +22866,7 @@ static void m68k_op_movec_32_rc(void)
 			case 0x006:			/* DTT0 */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DTT0 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22327,15 +22874,15 @@ static void m68k_op_movec_32_rc(void)
 			case 0x007:			/* DTT1 */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_DTT1 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
 				return;
-			case 0x805:			/* MMUSR */
+			case 0x805:			/* MMUSR (040) */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_MMU_SR_040 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22343,7 +22890,7 @@ static void m68k_op_movec_32_rc(void)
 			case 0x806:			/* URP */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_URP = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22351,7 +22898,7 @@ static void m68k_op_movec_32_rc(void)
 			case 0x807:			/* SRP */
 				if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 				{
-					/* TODO */
+					REG_SRP040 = REG_DA[(word2 >> 12) & 15];
 					return;
 				}
 				m68ki_exception_illegal();
@@ -22379,7 +22926,7 @@ static void m68k_op_movem_16_re_pd(void)
 		if(register_list & (1 << i))
 		{
 			ea -= 2;
-			m68ki_write_16(ea, MASK_OUT_ABOVE_16(REG_DA[15-i]));
+			m68ki_write_16(ea, MASK_OUT_ABOVE_16(m68ki_movem_pd_value(15-i,2)));
 			count++;
 		}
 	AY = ea;
@@ -22494,8 +23041,7 @@ static void m68k_op_movem_32_re_pd(void)
 		if(register_list & (1 << i))
 		{
 			ea -= 4;
-			m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
-			m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
+			m68ki_move_32_pd_write(ea, m68ki_movem_pd_value(15-i,4));
 			count++;
 		}
 	AY = ea;
@@ -22907,6 +23453,7 @@ static void m68k_op_movem_32_er_al(void)
 
 static void m68k_op_movep_16_re(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	uint ea = EA_AY_DI_16();
 	uint src = DX;
 
@@ -22917,6 +23464,7 @@ static void m68k_op_movep_16_re(void)
 
 static void m68k_op_movep_32_re(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	uint ea = EA_AY_DI_32();
 	uint src = DX;
 
@@ -22929,6 +23477,7 @@ static void m68k_op_movep_32_re(void)
 
 static void m68k_op_movep_16_er(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	uint ea = EA_AY_DI_16();
 	uint* r_dst = &DX;
 
@@ -22938,6 +23487,7 @@ static void m68k_op_movep_16_er(void)
 
 static void m68k_op_movep_32_er(void)
 {
+	if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_unimplemented_integer(); return; }
 	uint ea = EA_AY_DI_32();
 
 	DX = (m68ki_read_8(ea) << 24) + (m68ki_read_8(ea + 2) << 16)
@@ -22957,18 +23507,18 @@ static void m68k_op_moves_8_ai(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -22992,18 +23542,18 @@ static void m68k_op_moves_8_pi(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23027,18 +23577,18 @@ static void m68k_op_moves_8_pi7(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23062,18 +23612,18 @@ static void m68k_op_moves_8_pd(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23097,18 +23647,18 @@ static void m68k_op_moves_8_pd7(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23132,18 +23682,18 @@ static void m68k_op_moves_8_di(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23167,18 +23717,18 @@ static void m68k_op_moves_8_ix(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23202,18 +23752,18 @@ static void m68k_op_moves_8_aw(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23237,18 +23787,18 @@ static void m68k_op_moves_8_al(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_8_fc(ea, REG_DFC, MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,1,MASK_OUT_ABOVE_8(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_read_8_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_8(m68ki_moves_read(ea,REG_SFC,1));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_read_8_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_8(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,1);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23272,18 +23822,18 @@ static void m68k_op_moves_16_ai(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23307,18 +23857,18 @@ static void m68k_op_moves_16_pi(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23342,18 +23892,18 @@ static void m68k_op_moves_16_pd(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23377,18 +23927,18 @@ static void m68k_op_moves_16_di(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23412,18 +23962,18 @@ static void m68k_op_moves_16_ix(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23447,18 +23997,18 @@ static void m68k_op_moves_16_aw(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23482,18 +24032,18 @@ static void m68k_op_moves_16_al(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_16_fc(ea, REG_DFC, MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
+				m68ki_moves_write(ea,REG_DFC,2,MASK_OUT_ABOVE_16(REG_DA[(word2 >> 12) & 15]));
 				return;
 			}
 			if(BIT_F(word2))		   /* Memory to address register */
 			{
-				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_read_16_fc(ea, REG_SFC));
+				REG_A[(word2 >> 12) & 7] = MAKE_INT_16(m68ki_moves_read(ea,REG_SFC,2));
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to data register */
-			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_read_16_fc(ea, REG_SFC);
+			REG_D[(word2 >> 12) & 7] = MASK_OUT_BELOW_16(REG_D[(word2 >> 12) & 7]) | m68ki_moves_read(ea,REG_SFC,2);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23517,13 +24067,13 @@ static void m68k_op_moves_32_ai(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23547,13 +24097,13 @@ static void m68k_op_moves_32_pi(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23577,13 +24127,13 @@ static void m68k_op_moves_32_pd(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23607,13 +24157,13 @@ static void m68k_op_moves_32_di(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23637,13 +24187,13 @@ static void m68k_op_moves_32_ix(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23667,13 +24217,13 @@ static void m68k_op_moves_32_aw(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23697,13 +24247,13 @@ static void m68k_op_moves_32_al(void)
 			m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 			if(BIT_B(word2))		   /* Register to memory */
 			{
-				m68ki_write_32_fc(ea, REG_DFC, REG_DA[(word2 >> 12) & 15]);
+				m68ki_moves_write(ea,REG_DFC,4,REG_DA[(word2 >> 12) & 15]);
 				if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 					USE_CYCLES(2);
 				return;
 			}
 			/* Memory to register */
-			REG_DA[(word2 >> 12) & 15] = m68ki_read_32_fc(ea, REG_SFC);
+			REG_DA[(word2 >> 12) & 15] = m68ki_moves_read(ea,REG_SFC,4);
 			if(CPU_TYPE_IS_020_VARIANT(CPU_TYPE))
 				USE_CYCLES(2);
 			return;
@@ -23726,11 +24276,49 @@ static void m68k_op_moveq_32(void)
 }
 
 
+#if M68K_EMULATE_060
+static void m68k_op_move16_060(void)
+{
+    unsigned reg=REG_IR&7, form=REG_IR&0x38, other=0, n;
+    uint source,dest,words[4];
+    if(form==0x20) {
+        other=(OPER_I_16()>>12)&7;
+        source=REG_A[reg]; dest=REG_A[other];
+    } else {
+        uint absolute=OPER_I_32();
+        source=(form&8) ? absolute : REG_A[reg];
+        dest=(form&8) ? REG_A[reg] : absolute;
+    }
+    source&=~15u; dest&=~15u;
+    if(M68KI_060_MMU_ACTIVE) {
+        m68ki_060_mmu_move16(source,words,0);
+        m68ki_060_mmu_move16(dest,words,1);
+    } else {
+        for(n=0;n<4;n++) words[n]=m68ki_read_32(source+n*4);
+        for(n=0;n<4;n++) m68ki_write_32(dest+n*4,words[n]);
+    }
+    if(form==0x20) {
+        if(reg!=other) REG_A[reg]+=16;
+        REG_A[other]+=16;
+    } else if(form<0x10) REG_A[reg]+=16;
+}
+#endif
+
 static void m68k_op_move16_32(void)
 {
 	uint16 w2 = OPER_I_16();
-	int ax = REG_IR & 7;
-	int ay = (w2 >> 12) & 7;
+	int ax;
+	int ay;
+
+	/* MOVE16 is 68040-only. */
+	if (!CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+	{
+		m68ki_exception_1111();
+		return;
+	}
+
+	ax = REG_IR & 7;
+	ay = (w2 >> 12) & 7;
 
 	m68ki_write_32(REG_A[ay],    m68ki_read_32(REG_A[ax]));
 	m68ki_write_32(REG_A[ay]+4,  m68ki_read_32(REG_A[ax]+4));
@@ -24061,6 +24649,7 @@ static void m68k_op_mull_32_d(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24119,6 +24708,7 @@ static void m68k_op_mull_32_d(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24185,6 +24775,7 @@ static void m68k_op_mull_32_ai(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24243,6 +24834,7 @@ static void m68k_op_mull_32_ai(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24309,6 +24901,7 @@ static void m68k_op_mull_32_pi(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24367,6 +24960,7 @@ static void m68k_op_mull_32_pi(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24433,6 +25027,7 @@ static void m68k_op_mull_32_pd(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24491,6 +25086,7 @@ static void m68k_op_mull_32_pd(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24557,6 +25153,7 @@ static void m68k_op_mull_32_di(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24615,6 +25212,7 @@ static void m68k_op_mull_32_di(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24681,6 +25279,7 @@ static void m68k_op_mull_32_ix(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24739,6 +25338,7 @@ static void m68k_op_mull_32_ix(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24805,6 +25405,7 @@ static void m68k_op_mull_32_aw(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24863,6 +25464,7 @@ static void m68k_op_mull_32_aw(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24929,6 +25531,7 @@ static void m68k_op_mull_32_al(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -24987,6 +25590,7 @@ static void m68k_op_mull_32_al(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25053,6 +25657,7 @@ static void m68k_op_mull_32_pcdi(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25111,6 +25716,7 @@ static void m68k_op_mull_32_pcdi(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25177,6 +25783,7 @@ static void m68k_op_mull_32_pcix(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25235,6 +25842,7 @@ static void m68k_op_mull_32_pcix(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25301,6 +25909,7 @@ static void m68k_op_mull_32_i(void)
 		uint64 dst = REG_D[(word2 >> 12) & 7];
 		uint64 res;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25359,6 +25968,7 @@ static void m68k_op_mull_32_i(void)
 		uint lo;
 		uint hi;
 
+		if(CPU_TYPE_IS_060(CPU_TYPE) && BIT_A(word2)) { m68ki_060_unimplemented_integer(); return; }
 		FLAG_C = CFLAG_CLEAR;
 
 		if(BIT_B(word2))			   /* signed */
@@ -25450,7 +26060,7 @@ static void m68k_op_nbcd_8_d(void)
 static void m68k_op_nbcd_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25464,7 +26074,7 @@ static void m68k_op_nbcd_8_ai(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25475,6 +26085,10 @@ static void m68k_op_nbcd_8_ai(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25483,7 +26097,7 @@ static void m68k_op_nbcd_8_ai(void)
 static void m68k_op_nbcd_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25497,7 +26111,7 @@ static void m68k_op_nbcd_8_pi(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25508,6 +26122,10 @@ static void m68k_op_nbcd_8_pi(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25516,7 +26134,7 @@ static void m68k_op_nbcd_8_pi(void)
 static void m68k_op_nbcd_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25530,7 +26148,7 @@ static void m68k_op_nbcd_8_pi7(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25541,6 +26159,10 @@ static void m68k_op_nbcd_8_pi7(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25549,7 +26171,7 @@ static void m68k_op_nbcd_8_pi7(void)
 static void m68k_op_nbcd_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25563,7 +26185,7 @@ static void m68k_op_nbcd_8_pd(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25574,6 +26196,10 @@ static void m68k_op_nbcd_8_pd(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25582,7 +26208,7 @@ static void m68k_op_nbcd_8_pd(void)
 static void m68k_op_nbcd_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25596,7 +26222,7 @@ static void m68k_op_nbcd_8_pd7(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25607,6 +26233,10 @@ static void m68k_op_nbcd_8_pd7(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25615,7 +26245,7 @@ static void m68k_op_nbcd_8_pd7(void)
 static void m68k_op_nbcd_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25629,7 +26259,7 @@ static void m68k_op_nbcd_8_di(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25640,6 +26270,10 @@ static void m68k_op_nbcd_8_di(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25648,7 +26282,7 @@ static void m68k_op_nbcd_8_di(void)
 static void m68k_op_nbcd_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25662,7 +26296,7 @@ static void m68k_op_nbcd_8_ix(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25673,6 +26307,10 @@ static void m68k_op_nbcd_8_ix(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25681,7 +26319,7 @@ static void m68k_op_nbcd_8_ix(void)
 static void m68k_op_nbcd_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25695,7 +26333,7 @@ static void m68k_op_nbcd_8_aw(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25706,6 +26344,10 @@ static void m68k_op_nbcd_8_aw(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25714,7 +26356,7 @@ static void m68k_op_nbcd_8_aw(void)
 static void m68k_op_nbcd_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = MASK_OUT_ABOVE_8(0x9a - dst - XFLAG_AS_1());
 
 	if(res != 0x9a)
@@ -25728,7 +26370,7 @@ static void m68k_op_nbcd_8_al(void)
 
 		FLAG_V &= res; /* Undefined V behavior part II */
 
-		m68ki_write_8(ea, MASK_OUT_ABOVE_8(res));
+		m68ki_rmw_write(ea,1,MASK_OUT_ABOVE_8(res));
 
 		FLAG_Z |= res;
 		FLAG_C = CFLAG_SET;
@@ -25739,6 +26381,10 @@ static void m68k_op_nbcd_8_al(void)
 		FLAG_V = VFLAG_CLEAR;
 		FLAG_C = CFLAG_CLEAR;
 		FLAG_X = XFLAG_CLEAR;
+#if M68K_EMULATE_060
+        /* Zero still completes the memory RMW bus sequence. */
+        if(M68KI_060_MMU_ACTIVE) m68ki_rmw_write(ea,1,0);
+#endif
 	}
 	FLAG_N = NFLAG_8(res);	/* Undefined N behavior */
 }
@@ -25761,7 +26407,7 @@ static void m68k_op_neg_8_d(void)
 static void m68k_op_neg_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25769,14 +26415,14 @@ static void m68k_op_neg_8_ai(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25784,14 +26430,14 @@ static void m68k_op_neg_8_pi(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25799,14 +26445,14 @@ static void m68k_op_neg_8_pi7(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25814,14 +26460,14 @@ static void m68k_op_neg_8_pd(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25829,14 +26475,14 @@ static void m68k_op_neg_8_pd7(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25844,14 +26490,14 @@ static void m68k_op_neg_8_di(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25859,14 +26505,14 @@ static void m68k_op_neg_8_ix(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25874,14 +26520,14 @@ static void m68k_op_neg_8_aw(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
 static void m68k_op_neg_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -25889,7 +26535,7 @@ static void m68k_op_neg_8_al(void)
 	FLAG_V = src & res;
 	FLAG_Z = MASK_OUT_ABOVE_8(res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -25910,7 +26556,7 @@ static void m68k_op_neg_16_d(void)
 static void m68k_op_neg_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25918,14 +26564,14 @@ static void m68k_op_neg_16_ai(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25933,14 +26579,14 @@ static void m68k_op_neg_16_pi(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25948,14 +26594,14 @@ static void m68k_op_neg_16_pd(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25963,14 +26609,14 @@ static void m68k_op_neg_16_di(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25978,14 +26624,14 @@ static void m68k_op_neg_16_ix(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -25993,14 +26639,14 @@ static void m68k_op_neg_16_aw(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
 static void m68k_op_neg_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -26008,7 +26654,7 @@ static void m68k_op_neg_16_al(void)
 	FLAG_V = (src & res)>>8;
 	FLAG_Z = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -26029,7 +26675,7 @@ static void m68k_op_neg_32_d(void)
 static void m68k_op_neg_32_ai(void)
 {
 	uint ea = EA_AY_AI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26037,14 +26683,14 @@ static void m68k_op_neg_32_ai(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_pi(void)
 {
 	uint ea = EA_AY_PI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26052,14 +26698,14 @@ static void m68k_op_neg_32_pi(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_pd(void)
 {
 	uint ea = EA_AY_PD_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26067,14 +26713,14 @@ static void m68k_op_neg_32_pd(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_di(void)
 {
 	uint ea = EA_AY_DI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26082,14 +26728,14 @@ static void m68k_op_neg_32_di(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_ix(void)
 {
 	uint ea = EA_AY_IX_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26097,14 +26743,14 @@ static void m68k_op_neg_32_ix(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_aw(void)
 {
 	uint ea = EA_AW_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26112,14 +26758,14 @@ static void m68k_op_neg_32_aw(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
 static void m68k_op_neg_32_al(void)
 {
 	uint ea = EA_AL_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -26127,7 +26773,7 @@ static void m68k_op_neg_32_al(void)
 	FLAG_V = (src & res)>>24;
 	FLAG_Z = MASK_OUT_ABOVE_32(res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -26150,7 +26796,7 @@ static void m68k_op_negx_8_d(void)
 static void m68k_op_negx_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26160,14 +26806,14 @@ static void m68k_op_negx_8_ai(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26177,14 +26823,14 @@ static void m68k_op_negx_8_pi(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26194,14 +26840,14 @@ static void m68k_op_negx_8_pi7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26211,14 +26857,14 @@ static void m68k_op_negx_8_pd(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26228,14 +26874,14 @@ static void m68k_op_negx_8_pd7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26245,14 +26891,14 @@ static void m68k_op_negx_8_di(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26262,14 +26908,14 @@ static void m68k_op_negx_8_ix(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26279,14 +26925,14 @@ static void m68k_op_negx_8_aw(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
 static void m68k_op_negx_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint src = m68ki_read_8(ea);
+	uint src = m68ki_rmw_read(ea,1);
 	uint res = 0 - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -26296,7 +26942,7 @@ static void m68k_op_negx_8_al(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -26319,7 +26965,7 @@ static void m68k_op_negx_16_d(void)
 static void m68k_op_negx_16_ai(void)
 {
 	uint ea  = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26329,14 +26975,14 @@ static void m68k_op_negx_16_ai(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_pi(void)
 {
 	uint ea  = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26346,14 +26992,14 @@ static void m68k_op_negx_16_pi(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_pd(void)
 {
 	uint ea  = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26363,14 +27009,14 @@ static void m68k_op_negx_16_pd(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_di(void)
 {
 	uint ea  = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26380,14 +27026,14 @@ static void m68k_op_negx_16_di(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_ix(void)
 {
 	uint ea  = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26397,14 +27043,14 @@ static void m68k_op_negx_16_ix(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_aw(void)
 {
 	uint ea  = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26414,14 +27060,14 @@ static void m68k_op_negx_16_aw(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
 static void m68k_op_negx_16_al(void)
 {
 	uint ea  = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = 0 - MASK_OUT_ABOVE_16(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -26431,7 +27077,7 @@ static void m68k_op_negx_16_al(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
@@ -26454,7 +27100,7 @@ static void m68k_op_negx_32_d(void)
 static void m68k_op_negx_32_ai(void)
 {
 	uint ea  = EA_AY_AI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26464,14 +27110,14 @@ static void m68k_op_negx_32_ai(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_pi(void)
 {
 	uint ea  = EA_AY_PI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26481,14 +27127,14 @@ static void m68k_op_negx_32_pi(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_pd(void)
 {
 	uint ea  = EA_AY_PD_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26498,14 +27144,14 @@ static void m68k_op_negx_32_pd(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_di(void)
 {
 	uint ea  = EA_AY_DI_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26515,14 +27161,14 @@ static void m68k_op_negx_32_di(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_ix(void)
 {
 	uint ea  = EA_AY_IX_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26532,14 +27178,14 @@ static void m68k_op_negx_32_ix(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_aw(void)
 {
 	uint ea  = EA_AW_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26549,14 +27195,14 @@ static void m68k_op_negx_32_aw(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
 static void m68k_op_negx_32_al(void)
 {
 	uint ea  = EA_AL_32();
-	uint src = m68ki_read_32(ea);
+	uint src = m68ki_rmw_read(ea,4);
 	uint res = 0 - MASK_OUT_ABOVE_32(src) - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -26566,7 +27212,7 @@ static void m68k_op_negx_32_al(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
@@ -26593,9 +27239,9 @@ static void m68k_op_not_8_d(void)
 static void m68k_op_not_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26607,9 +27253,9 @@ static void m68k_op_not_8_ai(void)
 static void m68k_op_not_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26621,9 +27267,9 @@ static void m68k_op_not_8_pi(void)
 static void m68k_op_not_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26635,9 +27281,9 @@ static void m68k_op_not_8_pi7(void)
 static void m68k_op_not_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26649,9 +27295,9 @@ static void m68k_op_not_8_pd(void)
 static void m68k_op_not_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26663,9 +27309,9 @@ static void m68k_op_not_8_pd7(void)
 static void m68k_op_not_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26677,9 +27323,9 @@ static void m68k_op_not_8_di(void)
 static void m68k_op_not_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26691,9 +27337,9 @@ static void m68k_op_not_8_ix(void)
 static void m68k_op_not_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26705,9 +27351,9 @@ static void m68k_op_not_8_aw(void)
 static void m68k_op_not_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint res = MASK_OUT_ABOVE_8(~m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(~m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -26733,9 +27379,9 @@ static void m68k_op_not_16_d(void)
 static void m68k_op_not_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26747,9 +27393,9 @@ static void m68k_op_not_16_ai(void)
 static void m68k_op_not_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26761,9 +27407,9 @@ static void m68k_op_not_16_pi(void)
 static void m68k_op_not_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26775,9 +27421,9 @@ static void m68k_op_not_16_pd(void)
 static void m68k_op_not_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26789,9 +27435,9 @@ static void m68k_op_not_16_di(void)
 static void m68k_op_not_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26803,9 +27449,9 @@ static void m68k_op_not_16_ix(void)
 static void m68k_op_not_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26817,9 +27463,9 @@ static void m68k_op_not_16_aw(void)
 static void m68k_op_not_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint res = MASK_OUT_ABOVE_16(~m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(~m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -26843,9 +27489,9 @@ static void m68k_op_not_32_d(void)
 static void m68k_op_not_32_ai(void)
 {
 	uint ea = EA_AY_AI_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26857,9 +27503,9 @@ static void m68k_op_not_32_ai(void)
 static void m68k_op_not_32_pi(void)
 {
 	uint ea = EA_AY_PI_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26871,9 +27517,9 @@ static void m68k_op_not_32_pi(void)
 static void m68k_op_not_32_pd(void)
 {
 	uint ea = EA_AY_PD_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26885,9 +27531,9 @@ static void m68k_op_not_32_pd(void)
 static void m68k_op_not_32_di(void)
 {
 	uint ea = EA_AY_DI_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26899,9 +27545,9 @@ static void m68k_op_not_32_di(void)
 static void m68k_op_not_32_ix(void)
 {
 	uint ea = EA_AY_IX_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26913,9 +27559,9 @@ static void m68k_op_not_32_ix(void)
 static void m68k_op_not_32_aw(void)
 {
 	uint ea = EA_AW_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -26927,9 +27573,9 @@ static void m68k_op_not_32_aw(void)
 static void m68k_op_not_32_al(void)
 {
 	uint ea = EA_AL_32();
-	uint res = MASK_OUT_ABOVE_32(~m68ki_read_32(ea));
+	uint res = MASK_OUT_ABOVE_32(~m68ki_rmw_read(ea,4));
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27326,9 +27972,9 @@ static void m68k_op_or_32_er_i(void)
 static void m68k_op_or_8_re_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27340,9 +27986,9 @@ static void m68k_op_or_8_re_ai(void)
 static void m68k_op_or_8_re_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27354,9 +28000,9 @@ static void m68k_op_or_8_re_pi(void)
 static void m68k_op_or_8_re_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27368,9 +28014,9 @@ static void m68k_op_or_8_re_pi7(void)
 static void m68k_op_or_8_re_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27382,9 +28028,9 @@ static void m68k_op_or_8_re_pd(void)
 static void m68k_op_or_8_re_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27396,9 +28042,9 @@ static void m68k_op_or_8_re_pd7(void)
 static void m68k_op_or_8_re_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27410,9 +28056,9 @@ static void m68k_op_or_8_re_di(void)
 static void m68k_op_or_8_re_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27424,9 +28070,9 @@ static void m68k_op_or_8_re_ix(void)
 static void m68k_op_or_8_re_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27438,9 +28084,9 @@ static void m68k_op_or_8_re_aw(void)
 static void m68k_op_or_8_re_al(void)
 {
 	uint ea = EA_AL_8();
-	uint res = MASK_OUT_ABOVE_8(DX | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(DX | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27452,9 +28098,9 @@ static void m68k_op_or_8_re_al(void)
 static void m68k_op_or_16_re_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27466,9 +28112,9 @@ static void m68k_op_or_16_re_ai(void)
 static void m68k_op_or_16_re_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27480,9 +28126,9 @@ static void m68k_op_or_16_re_pi(void)
 static void m68k_op_or_16_re_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27494,9 +28140,9 @@ static void m68k_op_or_16_re_pd(void)
 static void m68k_op_or_16_re_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27508,9 +28154,9 @@ static void m68k_op_or_16_re_di(void)
 static void m68k_op_or_16_re_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27522,9 +28168,9 @@ static void m68k_op_or_16_re_ix(void)
 static void m68k_op_or_16_re_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27536,9 +28182,9 @@ static void m68k_op_or_16_re_aw(void)
 static void m68k_op_or_16_re_al(void)
 {
 	uint ea = EA_AL_16();
-	uint res = MASK_OUT_ABOVE_16(DX | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(DX | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27550,9 +28196,9 @@ static void m68k_op_or_16_re_al(void)
 static void m68k_op_or_32_re_ai(void)
 {
 	uint ea = EA_AY_AI_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27564,9 +28210,9 @@ static void m68k_op_or_32_re_ai(void)
 static void m68k_op_or_32_re_pi(void)
 {
 	uint ea = EA_AY_PI_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27578,9 +28224,9 @@ static void m68k_op_or_32_re_pi(void)
 static void m68k_op_or_32_re_pd(void)
 {
 	uint ea = EA_AY_PD_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27592,9 +28238,9 @@ static void m68k_op_or_32_re_pd(void)
 static void m68k_op_or_32_re_di(void)
 {
 	uint ea = EA_AY_DI_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27606,9 +28252,9 @@ static void m68k_op_or_32_re_di(void)
 static void m68k_op_or_32_re_ix(void)
 {
 	uint ea = EA_AY_IX_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27620,9 +28266,9 @@ static void m68k_op_or_32_re_ix(void)
 static void m68k_op_or_32_re_aw(void)
 {
 	uint ea = EA_AW_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27634,9 +28280,9 @@ static void m68k_op_or_32_re_aw(void)
 static void m68k_op_or_32_re_al(void)
 {
 	uint ea = EA_AL_32();
-	uint res = DX | m68ki_read_32(ea);
+	uint res = DX | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27660,9 +28306,9 @@ static void m68k_op_ori_8_ai(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_AI_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27675,9 +28321,9 @@ static void m68k_op_ori_8_pi(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PI_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27690,9 +28336,9 @@ static void m68k_op_ori_8_pi7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PI_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27705,9 +28351,9 @@ static void m68k_op_ori_8_pd(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PD_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27720,9 +28366,9 @@ static void m68k_op_ori_8_pd7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PD_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27735,9 +28381,9 @@ static void m68k_op_ori_8_di(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_DI_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27750,9 +28396,9 @@ static void m68k_op_ori_8_ix(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_IX_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27765,9 +28411,9 @@ static void m68k_op_ori_8_aw(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AW_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27780,9 +28426,9 @@ static void m68k_op_ori_8_al(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AL_8();
-	uint res = MASK_OUT_ABOVE_8(src | m68ki_read_8(ea));
+	uint res = MASK_OUT_ABOVE_8(src | m68ki_rmw_read(ea,1));
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1, res);
 
 	FLAG_N = NFLAG_8(res);
 	FLAG_Z = res;
@@ -27806,9 +28452,9 @@ static void m68k_op_ori_16_ai(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_AI_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27821,9 +28467,9 @@ static void m68k_op_ori_16_pi(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PI_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27836,9 +28482,9 @@ static void m68k_op_ori_16_pd(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PD_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27851,9 +28497,9 @@ static void m68k_op_ori_16_di(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_DI_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27866,9 +28512,9 @@ static void m68k_op_ori_16_ix(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_IX_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27881,9 +28527,9 @@ static void m68k_op_ori_16_aw(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AW_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27896,9 +28542,9 @@ static void m68k_op_ori_16_al(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AL_16();
-	uint res = MASK_OUT_ABOVE_16(src | m68ki_read_16(ea));
+	uint res = MASK_OUT_ABOVE_16(src | m68ki_rmw_read(ea,2));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -27922,9 +28568,9 @@ static void m68k_op_ori_32_ai(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_AI_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27937,9 +28583,9 @@ static void m68k_op_ori_32_pi(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PI_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27952,9 +28598,9 @@ static void m68k_op_ori_32_pd(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PD_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27967,9 +28613,9 @@ static void m68k_op_ori_32_di(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_DI_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27982,9 +28628,9 @@ static void m68k_op_ori_32_ix(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_IX_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -27997,9 +28643,9 @@ static void m68k_op_ori_32_aw(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AW_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -28012,9 +28658,9 @@ static void m68k_op_ori_32_al(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AL_32();
-	uint res = src | m68ki_read_32(ea);
+	uint res = src | m68ki_rmw_read(ea,4);
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4, res);
 
 	FLAG_N = NFLAG_32(res);
 	FLAG_Z = res;
@@ -28180,9 +28826,66 @@ static void m68k_op_pea_32_pcix(void)
 }
 
 
+static void m68k_op_cinv_cpush_40(void)
+{
+	/*
+	 * 68040 CINV* / CPUSH* (0xF4xx) — MAME xf400_cinv_l_4 style.
+	 * Cache contents are not modelled; IC/BC clear the prefetch only.
+	 */
+	unsigned cache;
+
+	if (!CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+	{
+		m68ki_exception_1111();
+		return;
+	}
+	if (!FLAG_S)
+	{
+		m68ki_exception_privilege_violation();
+		return;
+	}
+
+	cache = (REG_IR >> 6) & 3u;
+	switch (cache)
+	{
+	case 1: /* data cache — unmodelled */
+		break;
+	case 2: /* instruction */
+	case 3: /* both */
+		/* Cache not modelled; invalidate prefetch (MAME m68ki_ic_clear). */
+		CPU_PREF_ADDR = ~0u;
+		break;
+	default: /* cache select = neither: 060 accepts the instruction. */
+        if(!CPU_TYPE_IS_060(CPU_TYPE)) m68ki_exception_1111();
+		break;
+	}
+}
+
+
 static void m68k_op_pflush_32(void)
 {
-	if ((CPU_TYPE_IS_EC020_PLUS(CPU_TYPE)) && (HAS_PMMU))
+	/* 68040 PFLUSHA / PFLUSHAN / related ATC ops (0xF5xx): NOP.
+	 * Pre-040 with PMMU: keep the historical silent return. */
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+	{
+		if (!FLAG_S)
+		{
+			m68ki_exception_privilege_violation();
+			return;
+		}
+#if M68K_EMULATE_060
+        if(CPU_TYPE_IS_060(CPU_TYPE) && (REG_IR&0xffe0)==0xf500) {
+            unsigned global=!!(REG_IR&8);
+            if(REG_IR&16) m68k060_atc_flush_all(&m68ki_cpu.atc060,global);
+            else m68k060_atc_flush_page(&m68ki_cpu.atc060,REG_MMU_TC,
+                REG_A[REG_IR&7],!!(REG_DFC&4),global);
+        }
+        if(CPU_TYPE_IS_060(CPU_TYPE) && (REG_IR&0xffb8)==0xf588)
+            m68ki_060_plpa();
+#endif
+		return;
+	}
+	if ((CPU_TYPE_IS_EC020_PLUS(CPU_TYPE)) && (HAS_PMMU) && !CPU_TYPE_IS_040_PLUS(CPU_TYPE))
 		return;
 	m68ki_exception_1111();
 }
@@ -28190,6 +28893,12 @@ static void m68k_op_pflush_32(void)
 
 static void m68k_op_pmmu_32(void)
 {
+	/* 68040 does not implement 68851/68030 PMOVE-style ops. */
+	if (CPU_TYPE_IS_040_PLUS(CPU_TYPE))
+	{
+		m68ki_exception_1111();
+		return;
+	}
 	if ((CPU_TYPE_IS_EC020_PLUS(CPU_TYPE)) && (HAS_PMMU))
 	{
 		m68881_mmu_ops();
@@ -28355,10 +29064,10 @@ static void m68k_op_ror_32_r(void)
 static void m68k_op_ror_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28370,10 +29079,10 @@ static void m68k_op_ror_16_ai(void)
 static void m68k_op_ror_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28385,10 +29094,10 @@ static void m68k_op_ror_16_pi(void)
 static void m68k_op_ror_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28400,10 +29109,10 @@ static void m68k_op_ror_16_pd(void)
 static void m68k_op_ror_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28415,10 +29124,10 @@ static void m68k_op_ror_16_di(void)
 static void m68k_op_ror_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28430,10 +29139,10 @@ static void m68k_op_ror_16_ix(void)
 static void m68k_op_ror_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28445,10 +29154,10 @@ static void m68k_op_ror_16_aw(void)
 static void m68k_op_ror_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_16(src, 1);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28616,10 +29325,10 @@ static void m68k_op_rol_32_r(void)
 static void m68k_op_rol_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28631,10 +29340,10 @@ static void m68k_op_rol_16_ai(void)
 static void m68k_op_rol_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28646,10 +29355,10 @@ static void m68k_op_rol_16_pi(void)
 static void m68k_op_rol_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28661,10 +29370,10 @@ static void m68k_op_rol_16_pd(void)
 static void m68k_op_rol_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28676,10 +29385,10 @@ static void m68k_op_rol_16_di(void)
 static void m68k_op_rol_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28691,10 +29400,10 @@ static void m68k_op_rol_16_ix(void)
 static void m68k_op_rol_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28706,10 +29415,10 @@ static void m68k_op_rol_16_aw(void)
 static void m68k_op_rol_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = MASK_OUT_ABOVE_16(ROL_16(src, 1));
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28928,13 +29637,13 @@ static void m68k_op_roxr_32_r(void)
 static void m68k_op_roxr_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28945,13 +29654,13 @@ static void m68k_op_roxr_16_ai(void)
 static void m68k_op_roxr_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28962,13 +29671,13 @@ static void m68k_op_roxr_16_pi(void)
 static void m68k_op_roxr_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28979,13 +29688,13 @@ static void m68k_op_roxr_16_pd(void)
 static void m68k_op_roxr_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -28996,13 +29705,13 @@ static void m68k_op_roxr_16_di(void)
 static void m68k_op_roxr_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29013,13 +29722,13 @@ static void m68k_op_roxr_16_ix(void)
 static void m68k_op_roxr_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29030,13 +29739,13 @@ static void m68k_op_roxr_16_aw(void)
 static void m68k_op_roxr_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROR_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29255,13 +29964,13 @@ static void m68k_op_roxl_32_r(void)
 static void m68k_op_roxl_16_ai(void)
 {
 	uint ea = EA_AY_AI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29272,13 +29981,13 @@ static void m68k_op_roxl_16_ai(void)
 static void m68k_op_roxl_16_pi(void)
 {
 	uint ea = EA_AY_PI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29289,13 +29998,13 @@ static void m68k_op_roxl_16_pi(void)
 static void m68k_op_roxl_16_pd(void)
 {
 	uint ea = EA_AY_PD_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29306,13 +30015,13 @@ static void m68k_op_roxl_16_pd(void)
 static void m68k_op_roxl_16_di(void)
 {
 	uint ea = EA_AY_DI_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29323,13 +30032,13 @@ static void m68k_op_roxl_16_di(void)
 static void m68k_op_roxl_16_ix(void)
 {
 	uint ea = EA_AY_IX_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29340,13 +30049,13 @@ static void m68k_op_roxl_16_ix(void)
 static void m68k_op_roxl_16_aw(void)
 {
 	uint ea = EA_AW_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29357,13 +30066,13 @@ static void m68k_op_roxl_16_aw(void)
 static void m68k_op_roxl_16_al(void)
 {
 	uint ea = EA_AL_16();
-	uint src = m68ki_read_16(ea);
+	uint src = m68ki_rmw_read(ea,2);
 	uint res = ROL_17(src | (XFLAG_AS_1() << 16), 1);
 
 	FLAG_C = FLAG_X = res >> 8;
 	res = MASK_OUT_ABOVE_16(res);
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2, res);
 
 	FLAG_N = NFLAG_16(res);
 	FLAG_Z = res;
@@ -29386,8 +30095,34 @@ static void m68k_op_rtd_32(void)
 }
 
 
+static void m68ki_rte_set_sr(uint new_sr)
+{
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+    if(CPU_TYPE==CPU_TYPE_030) {
+        int i;
+        /* RTE is complete before the newly unmasked interrupt is accepted.
+         * A vector fault must restore this boundary, not the RTE itself. */
+        m68ki_set_sr_noint(new_sr);
+        /* A pending trace still identifies the RTE as the executed
+         * instruction and must run before any newly unmasked interrupt. */
+        if(m68ki_tracing&0x8000u) return;
+        REG_PPC=REG_PC;
+        for(i=0;i<16;i++) REG_DA_SAVE[i]=REG_DA[i];
+        m68ki_cpu.mmu030_sr_save=(uint16)m68ki_get_sr();
+        m68ki_cpu.mmu030_fault_frame=m68ki_cpu.mmu030_fetch_active=m68ki_cpu.mmu030_lrmw_active=0;
+        m68ki_cpu.mmu030_read_count=m68ki_cpu.mmu030_read_run_count=m68ki_cpu.mmu030_journal_count=0;
+        m68ki_check_interrupts();
+        return;
+    }
+#endif
+    m68ki_set_sr(new_sr);
+}
+
 static void m68k_op_rte_32(void)
 {
+#if M68K_EMULATE_060
+    if(CPU_TYPE_IS_060(CPU_TYPE)) { m68ki_060_rte(); return; }
+#endif
 	if(FLAG_S)
 	{
 		uint new_sr;
@@ -29462,31 +30197,262 @@ rte_loop:
 		format_word = m68ki_read_16(REG_A[7]+6) >> 12;
 		switch(format_word)
 		{
-			case 0: /* Normal */
+			case 0: { /* Normal */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				uint32 frame_sp=REG_A[7];
+#endif
 				new_sr = m68ki_pull_16();
 				new_pc = m68ki_pull_32();
 				m68ki_fake_pull_16();	/* format word */
 				m68ki_jump(new_pc);
-				m68ki_set_sr(new_sr);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				m68ki_030_restore_interrupt(frame_sp,new_pc);
+				m68ki_030_resume_trace(frame_sp);
+#endif
 				CPU_INSTR_MODE = INSTRUCTION_YES;
 				CPU_RUN_MODE = RUN_MODE_NORMAL;
+				m68ki_rte_set_sr(new_sr);
 				return;
+			}
 			case 1: /* Throwaway */
 				new_sr = m68ki_pull_16();
 				m68ki_fake_pull_32();	/* program counter */
 				m68ki_fake_pull_16();	/* format word */
 				m68ki_set_sr_noint(new_sr);
 				goto rte_loop;
-			case 2: /* Trap */
+			case 2: { /* Trap */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				uint32 frame_sp=REG_A[7];
+#endif
 				new_sr = m68ki_pull_16();
 				new_pc = m68ki_pull_32();
 				m68ki_fake_pull_16();	/* format word */
 				m68ki_fake_pull_32();	/* address */
 				m68ki_jump(new_pc);
-				m68ki_set_sr(new_sr);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				m68ki_030_resume_trace(frame_sp);
+#endif
 				CPU_INSTR_MODE = INSTRUCTION_YES;
 				CPU_RUN_MODE = RUN_MODE_NORMAL;
+				m68ki_rte_set_sr(new_sr);
 				return;
+			}
+			case 10: /* Short bus cycle (68020/68030 address/bus fault) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				if(CPU_TYPE==CPU_TYPE_030) {
+					(void)m68ki_read_16(REG_A[7]);
+					(void)m68ki_read_16(REG_A[7]+30);
+					CPU_RUN_MODE=RUN_MODE_BERR_AERR_RESET_WSF;
+				}
+#endif
+				new_sr = m68ki_pull_16();
+				new_pc = m68ki_pull_32();
+				m68ki_fake_pull_16();	/* format/vector word */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* SSR + internal */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* pipe C/B */
+				m68ki_fake_pull_32();	/* fault address */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_32();	/* data output buffer */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* internal */
+				m68ki_jump(new_pc);
+				CPU_RUN_MODE = RUN_MODE_NORMAL;
+				CPU_INSTR_MODE = INSTRUCTION_YES;
+				m68ki_rte_set_sr(new_sr);
+				return;
+			case 11: { /* Long bus cycle (68020/68030 mid-instruction fault) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				uint32 frame_sp=REG_A[7];
+				uint32 restart_magic=0, restart_address=0, restart_value=0, restart_pc=0, restart_meta=0;
+				uint32 replay_address=0, replay_value=0, replay_meta=0;
+				uint32 replay2_address=0, replay2_value=0, replay2_meta=0;
+				uint32 run_count=0, run_base=0, run_meta=0, run_values[16], pool_token=0;
+				uint32 journal_count=0, journal_values[96];
+				uint32 frame_ssw=0, frame_fault_address=0, frame_dib=0;
+				uint32 frame_instruction_end=0;
+				uint32 frame_stage_b=0;
+				static const unsigned run_offsets[8]={28,32,40,48,76,80,84,88};
+				static const unsigned journal_offsets[9]={20,28,32,40,48,76,80,84,88};
+				if(CPU_TYPE==CPU_TYPE_030) {
+					/* This core emits version 0 in the high nibble of SP+$36. */
+					if(m68ki_read_16(REG_A[7]+54)&0xf000u) {
+						m68ki_exception_format_error(); return;
+					}
+					/* Probe both ends before loading internal state. A fault in
+					 * this validation phase is restartable, not a double fault. */
+					(void)m68ki_read_16(REG_A[7]);
+					(void)m68ki_read_16(REG_A[7]+90);
+					CPU_RUN_MODE=RUN_MODE_BERR_AERR_RESET_WSF;
+					restart_magic=m68ki_read_32(REG_A[7]+56);
+					frame_ssw=m68ki_read_16(REG_A[7]+10);
+					frame_stage_b=m68ki_read_16(REG_A[7]+14);
+					frame_instruction_end=m68ki_read_32(REG_A[7]+36);
+					if((restart_magic&0xff000000u)==0x6d000000u) {
+						run_count=(restart_magic>>16)&0xffu; run_meta=restart_magic&0xffffu;
+						if(run_count<3 || run_count>16 || !m68ki_030_replay_meta_valid(run_meta)) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return; }
+					}
+					if((restart_magic&0xff000000u)==0x70000000u) {
+						run_count=(restart_magic>>16)&0xffu; run_meta=restart_magic&0xffffu;
+						if(run_count!=9 || !m68ki_030_replay_meta_valid(run_meta)) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return; }
+					}
+					if((restart_magic&0xff000000u)==0x6e000000u) {
+						journal_count=(restart_magic>>16)&0xffu;
+						if(journal_count<3 || journal_count>32 || (restart_magic&0xffffu)) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return; }
+					}
+					if((restart_magic&0xff000000u)==0x6f000000u) {
+						journal_count=(restart_magic>>16)&0xffu;
+						if(journal_count!=3 || (restart_magic&0xffffu)) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return; }
+					}
+					if(restart_magic==0x50303352u || (restart_magic&0xff000000u)==0x6d000000u || (restart_magic&0xff000000u)==0x6e000000u || (restart_magic&0xff000000u)==0x6f000000u || (restart_magic&0xff000000u)==0x70000000u) {
+						frame_fault_address=m68ki_read_32(REG_A[7]+16);
+						frame_dib=m68ki_read_32(REG_A[7]+44);
+						restart_address=m68ki_read_32(REG_A[7]+60);
+						restart_value=m68ki_read_32(REG_A[7]+64);
+						restart_pc=m68ki_read_32(REG_A[7]+68);
+						restart_meta=m68ki_read_32(REG_A[7]+72);
+						if(journal_count) {
+							unsigned j,slot;
+							if((restart_magic&0xff000000u)==0x6f000000u) {
+								for(j=0;j<9;j++) journal_values[j]=m68ki_read_32(REG_A[7]+journal_offsets[j]);
+							} else {
+							pool_token=(m68ki_read_16(REG_A[7]+8)<<16)|m68ki_read_16(REG_A[7]+52);
+							slot=pool_token&63;
+							if(!pool_token || m68ki_cpu.mmu030_restart_pool[slot][0]!=pool_token) {
+								CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return;
+							}
+							for(j=0;j<journal_count*3;j++) journal_values[j]=m68ki_cpu.mmu030_restart_pool[slot][j+1];
+							}
+						} else if(run_count) {
+							unsigned j; run_base=m68ki_read_32(REG_A[7]+20);
+							for(j=0;j<run_count && j<8;j++) run_values[j]=m68ki_read_32(REG_A[7]+run_offsets[j]);
+							if(run_count>8) {
+								if((restart_magic&0xff000000u)==0x70000000u)
+									run_values[8]=(m68ki_read_16(REG_A[7]+8)<<16)|m68ki_read_16(REG_A[7]+52);
+								else {
+								unsigned slot;
+								pool_token=(m68ki_read_16(REG_A[7]+8)<<16)|m68ki_read_16(REG_A[7]+52);
+								slot=pool_token&63;
+								if(!pool_token || m68ki_cpu.mmu030_restart_pool[slot][0]!=pool_token) {
+									CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return;
+								}
+								for(j=8;j<run_count;j++) run_values[j]=m68ki_cpu.mmu030_restart_pool[slot][j-7];
+								}
+							}
+						} else {
+							replay_address=m68ki_read_32(REG_A[7]+76);
+							replay_value=m68ki_read_32(REG_A[7]+80);
+							replay_meta=m68ki_read_32(REG_A[7]+84);
+							replay2_address=m68ki_read_32(REG_A[7]+28);
+							replay2_value=m68ki_read_32(REG_A[7]+32);
+							replay2_meta=m68ki_read_32(REG_A[7]+88);
+						}
+					}
+				}
+#endif
+				new_sr = m68ki_pull_16();
+				new_pc = m68ki_pull_32();
+				m68ki_fake_pull_16();	/* format/vector word */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* SSR + internal */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* pipe C/B */
+				m68ki_fake_pull_32();	/* fault address */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_32();	/* data output buffer */
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_32();	/* remaining internal words */
+				m68ki_fake_pull_32();	/* stage B address */
+				m68ki_fake_pull_32();	/* internal */
+				m68ki_fake_pull_32();	/* data input buffer */
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_16();
+				m68ki_fake_pull_16();	/* version/internal */
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();
+				m68ki_fake_pull_32();	/* internal registers */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+				if(pool_token) m68ki_cpu.mmu030_restart_pool[pool_token&63][0]=0;
+				if(restart_magic==0x50303352u || (restart_magic&0xff000000u)==0x6d000000u || (restart_magic&0xff000000u)==0x6e000000u || (restart_magic&0xff000000u)==0x6f000000u || (restart_magic&0xff000000u)==0x70000000u) {
+					unsigned count=restart_meta&0xffu, size=(restart_meta>>8)&0xffu;
+					m68ki_cpu.mmu030_resume_meta=0;
+					m68ki_cpu.mmu030_replay_meta=0;
+					m68ki_cpu.mmu030_replay2_meta=0;
+					m68ki_cpu.mmu030_replay_run_count=0;
+					m68ki_cpu.mmu030_replay_journal_count=0;
+					m68ki_cpu.mmu030_manual_meta=0;
+					/* DF=0 with RM=1 means the handler completed the whole
+					 * locked instruction, not merely the faulting transfer. */
+					if(restart_pc==new_pc && (frame_ssw&0x80u) && !(frame_ssw&0x100u) &&
+					   !(frame_ssw&0xf000u) && frame_instruction_end) new_pc=frame_instruction_end;
+					/* With RM and DF both set, the entire locked operation is
+					 * rerun; earlier operand cycles must not be replayed. */
+					if((frame_ssw&0x180u)==0x180u) restart_pc=new_pc^1u;
+					if(restart_pc==new_pc && (restart_meta==0x02000000u ||
+					   ((size==2 || size==4) && count<size && !(restart_meta & 0xfef80000u)))) {
+						m68ki_cpu.mmu030_resume_pc=restart_pc;
+						m68ki_cpu.mmu030_resume_address=restart_address;
+						m68ki_cpu.mmu030_resume_value=restart_value;
+						m68ki_cpu.mmu030_resume_meta=restart_meta==0x02000000u ? 0 : restart_meta;
+						if(!(frame_ssw&0xf180u)) {
+							unsigned sizebits=frame_ssw&0x30u, fc=frame_ssw&7u;
+							unsigned size=sizebits==0 ? 4 : sizebits==0x10 ? 1 : sizebits==0x20 ? 2 : 3;
+							if(size) {
+								m68ki_cpu.mmu030_manual_pc=new_pc;
+								m68ki_cpu.mmu030_manual_address=frame_fault_address;
+								m68ki_cpu.mmu030_manual_value=frame_dib;
+								m68ki_cpu.mmu030_manual_meta=(fc<<8)|size|((frame_ssw&0x40) ? 0 : 0x10000u);
+							}
+						}
+						if(run_count) {
+							unsigned j; m68ki_cpu.mmu030_replay_run_base=run_base;
+							m68ki_cpu.mmu030_replay_run_meta=run_meta;
+							m68ki_cpu.mmu030_replay_run_count=run_count;
+							m68ki_cpu.mmu030_replay_run_index=0;
+							for(j=0;j<run_count;j++) m68ki_cpu.mmu030_replay_run_values[j]=run_values[j];
+						}
+						if(journal_count) {
+							unsigned j; m68ki_cpu.mmu030_replay_journal_count=journal_count;
+							m68ki_cpu.mmu030_replay_journal_index=0;
+							for(j=0;j<journal_count*3;j++) ((uint32*)m68ki_cpu.mmu030_replay_journal)[j]=journal_values[j];
+						}
+						if(m68ki_030_replay_meta_valid(replay_meta)) {
+							m68ki_cpu.mmu030_replay_address=replay_address;
+							m68ki_cpu.mmu030_replay_value=replay_value;
+							m68ki_cpu.mmu030_replay_meta=replay_meta;
+							if(m68ki_030_replay_meta_valid(replay2_meta)) {
+								m68ki_cpu.mmu030_replay2_address=replay2_address;
+								m68ki_cpu.mmu030_replay2_value=replay2_value;
+								m68ki_cpu.mmu030_replay2_meta=replay2_meta;
+							}
+						}
+					}
+				}
+				if(CPU_TYPE==CPU_TYPE_030 && (frame_ssw&0x4000u) && !(frame_ssw&0x1000u)) {
+					m68ki_cpu.mmu030_resume_pc=new_pc;
+					m68ki_cpu.mmu030_manual_fetch_pc=new_pc;
+					m68ki_cpu.mmu030_manual_fetch_address=frame_instruction_end;
+					m68ki_cpu.mmu030_manual_fetch_value=frame_stage_b;
+					m68ki_cpu.mmu030_manual_fetch_valid=1;
+				}
+				m68ki_030_restore_interrupt(frame_sp,new_pc);
+#endif
+				m68ki_jump(new_pc);
+				CPU_RUN_MODE = RUN_MODE_NORMAL;
+				CPU_INSTR_MODE = INSTRUCTION_YES;
+				m68ki_rte_set_sr(new_sr);
+				return;
+			}
 		}
 		/* Not handling long or short bus fault */
 		CPU_INSTR_MODE = INSTRUCTION_YES;
@@ -29554,7 +30520,7 @@ static void m68k_op_sbcd_8_mm_ax7(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(dst) - LOW_NIBBLE(src) - XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -29572,7 +30538,7 @@ static void m68k_op_sbcd_8_mm_ax7(void)
 	FLAG_N = NFLAG_8(res); /* Undefined N behavior */
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -29580,7 +30546,7 @@ static void m68k_op_sbcd_8_mm_ay7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(dst) - LOW_NIBBLE(src) - XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -29598,7 +30564,7 @@ static void m68k_op_sbcd_8_mm_ay7(void)
 	FLAG_N = NFLAG_8(res); /* Undefined N behavior */
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -29606,7 +30572,7 @@ static void m68k_op_sbcd_8_mm_axy7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(dst) - LOW_NIBBLE(src) - XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -29624,7 +30590,7 @@ static void m68k_op_sbcd_8_mm_axy7(void)
 	FLAG_N = NFLAG_8(res); /* Undefined N behavior */
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -29632,7 +30598,7 @@ static void m68k_op_sbcd_8_mm(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = LOW_NIBBLE(dst) - LOW_NIBBLE(src) - XFLAG_AS_1();
 
 	FLAG_V = ~res; /* Undefined V behavior */
@@ -29650,7 +30616,7 @@ static void m68k_op_sbcd_8_mm(void)
 	FLAG_N = NFLAG_8(res); /* Undefined N behavior */
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -30703,6 +31669,8 @@ static void m68k_op_stop(void)
 	if(FLAG_S)
 	{
 		uint new_sr = OPER_I_16();
+        if(CPU_TYPE_IS_060(CPU_TYPE) && !(new_sr & 0x2000))
+        { m68ki_exception_privilege_violation(); return; }
 		m68ki_trace_t0();			   /* auto-disable (see m68kcpu.h) */
 		CPU_STOPPED |= STOP_LEVEL_STOP;
 		m68ki_set_sr(new_sr);
@@ -31312,7 +32280,7 @@ static void m68k_op_sub_8_re_ai(void)
 {
 	uint ea = EA_AY_AI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31320,7 +32288,7 @@ static void m68k_op_sub_8_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31328,7 +32296,7 @@ static void m68k_op_sub_8_re_pi(void)
 {
 	uint ea = EA_AY_PI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31336,7 +32304,7 @@ static void m68k_op_sub_8_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31344,7 +32312,7 @@ static void m68k_op_sub_8_re_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31352,7 +32320,7 @@ static void m68k_op_sub_8_re_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31360,7 +32328,7 @@ static void m68k_op_sub_8_re_pd(void)
 {
 	uint ea = EA_AY_PD_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31368,7 +32336,7 @@ static void m68k_op_sub_8_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31376,7 +32344,7 @@ static void m68k_op_sub_8_re_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31384,7 +32352,7 @@ static void m68k_op_sub_8_re_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31392,7 +32360,7 @@ static void m68k_op_sub_8_re_di(void)
 {
 	uint ea = EA_AY_DI_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31400,7 +32368,7 @@ static void m68k_op_sub_8_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31408,7 +32376,7 @@ static void m68k_op_sub_8_re_ix(void)
 {
 	uint ea = EA_AY_IX_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31416,7 +32384,7 @@ static void m68k_op_sub_8_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31424,7 +32392,7 @@ static void m68k_op_sub_8_re_aw(void)
 {
 	uint ea = EA_AW_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31432,7 +32400,7 @@ static void m68k_op_sub_8_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31440,7 +32408,7 @@ static void m68k_op_sub_8_re_al(void)
 {
 	uint ea = EA_AL_8();
 	uint src = MASK_OUT_ABOVE_8(DX);
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31448,7 +32416,7 @@ static void m68k_op_sub_8_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31456,7 +32424,7 @@ static void m68k_op_sub_16_re_ai(void)
 {
 	uint ea = EA_AY_AI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31464,7 +32432,7 @@ static void m68k_op_sub_16_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31472,7 +32440,7 @@ static void m68k_op_sub_16_re_pi(void)
 {
 	uint ea = EA_AY_PI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31480,7 +32448,7 @@ static void m68k_op_sub_16_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31488,7 +32456,7 @@ static void m68k_op_sub_16_re_pd(void)
 {
 	uint ea = EA_AY_PD_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31496,7 +32464,7 @@ static void m68k_op_sub_16_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31504,7 +32472,7 @@ static void m68k_op_sub_16_re_di(void)
 {
 	uint ea = EA_AY_DI_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31512,7 +32480,7 @@ static void m68k_op_sub_16_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31520,7 +32488,7 @@ static void m68k_op_sub_16_re_ix(void)
 {
 	uint ea = EA_AY_IX_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31528,7 +32496,7 @@ static void m68k_op_sub_16_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31536,7 +32504,7 @@ static void m68k_op_sub_16_re_aw(void)
 {
 	uint ea = EA_AW_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31544,7 +32512,7 @@ static void m68k_op_sub_16_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31552,7 +32520,7 @@ static void m68k_op_sub_16_re_al(void)
 {
 	uint ea = EA_AL_16();
 	uint src = MASK_OUT_ABOVE_16(DX);
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -31560,7 +32528,7 @@ static void m68k_op_sub_16_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -31568,7 +32536,7 @@ static void m68k_op_sub_32_re_ai(void)
 {
 	uint ea = EA_AY_AI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31576,7 +32544,7 @@ static void m68k_op_sub_32_re_ai(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31584,7 +32552,7 @@ static void m68k_op_sub_32_re_pi(void)
 {
 	uint ea = EA_AY_PI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31592,7 +32560,7 @@ static void m68k_op_sub_32_re_pi(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31600,7 +32568,7 @@ static void m68k_op_sub_32_re_pd(void)
 {
 	uint ea = EA_AY_PD_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31608,7 +32576,7 @@ static void m68k_op_sub_32_re_pd(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31616,7 +32584,7 @@ static void m68k_op_sub_32_re_di(void)
 {
 	uint ea = EA_AY_DI_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31624,7 +32592,7 @@ static void m68k_op_sub_32_re_di(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31632,7 +32600,7 @@ static void m68k_op_sub_32_re_ix(void)
 {
 	uint ea = EA_AY_IX_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31640,7 +32608,7 @@ static void m68k_op_sub_32_re_ix(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31648,7 +32616,7 @@ static void m68k_op_sub_32_re_aw(void)
 {
 	uint ea = EA_AW_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31656,7 +32624,7 @@ static void m68k_op_sub_32_re_aw(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31664,7 +32632,7 @@ static void m68k_op_sub_32_re_al(void)
 {
 	uint ea = EA_AL_32();
 	uint src = DX;
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -31672,7 +32640,7 @@ static void m68k_op_sub_32_re_al(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -31908,7 +32876,7 @@ static void m68k_op_subi_8_ai(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31916,7 +32884,7 @@ static void m68k_op_subi_8_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31924,7 +32892,7 @@ static void m68k_op_subi_8_pi(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31932,7 +32900,7 @@ static void m68k_op_subi_8_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31940,7 +32908,7 @@ static void m68k_op_subi_8_pi7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31948,7 +32916,7 @@ static void m68k_op_subi_8_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31956,7 +32924,7 @@ static void m68k_op_subi_8_pd(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31964,7 +32932,7 @@ static void m68k_op_subi_8_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31972,7 +32940,7 @@ static void m68k_op_subi_8_pd7(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31980,7 +32948,7 @@ static void m68k_op_subi_8_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -31988,7 +32956,7 @@ static void m68k_op_subi_8_di(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -31996,7 +32964,7 @@ static void m68k_op_subi_8_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32004,7 +32972,7 @@ static void m68k_op_subi_8_ix(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32012,7 +32980,7 @@ static void m68k_op_subi_8_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32020,7 +32988,7 @@ static void m68k_op_subi_8_aw(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32028,7 +32996,7 @@ static void m68k_op_subi_8_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32036,7 +33004,7 @@ static void m68k_op_subi_8_al(void)
 {
 	uint src = OPER_I_8();
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32044,7 +33012,7 @@ static void m68k_op_subi_8_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32068,7 +33036,7 @@ static void m68k_op_subi_16_ai(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_AI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32076,7 +33044,7 @@ static void m68k_op_subi_16_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32084,7 +33052,7 @@ static void m68k_op_subi_16_pi(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32092,7 +33060,7 @@ static void m68k_op_subi_16_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32100,7 +33068,7 @@ static void m68k_op_subi_16_pd(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32108,7 +33076,7 @@ static void m68k_op_subi_16_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32116,7 +33084,7 @@ static void m68k_op_subi_16_di(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_DI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32124,7 +33092,7 @@ static void m68k_op_subi_16_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32132,7 +33100,7 @@ static void m68k_op_subi_16_ix(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AY_IX_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32140,7 +33108,7 @@ static void m68k_op_subi_16_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32148,7 +33116,7 @@ static void m68k_op_subi_16_aw(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AW_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32156,7 +33124,7 @@ static void m68k_op_subi_16_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32164,7 +33132,7 @@ static void m68k_op_subi_16_al(void)
 {
 	uint src = OPER_I_16();
 	uint ea = EA_AL_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32172,7 +33140,7 @@ static void m68k_op_subi_16_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32196,7 +33164,7 @@ static void m68k_op_subi_32_ai(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_AI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32204,7 +33172,7 @@ static void m68k_op_subi_32_ai(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32212,7 +33180,7 @@ static void m68k_op_subi_32_pi(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32220,7 +33188,7 @@ static void m68k_op_subi_32_pi(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32228,7 +33196,7 @@ static void m68k_op_subi_32_pd(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32236,7 +33204,7 @@ static void m68k_op_subi_32_pd(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32244,7 +33212,7 @@ static void m68k_op_subi_32_di(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_DI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32252,7 +33220,7 @@ static void m68k_op_subi_32_di(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32260,7 +33228,7 @@ static void m68k_op_subi_32_ix(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AY_IX_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32268,7 +33236,7 @@ static void m68k_op_subi_32_ix(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32276,7 +33244,7 @@ static void m68k_op_subi_32_aw(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AW_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32284,7 +33252,7 @@ static void m68k_op_subi_32_aw(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32292,7 +33260,7 @@ static void m68k_op_subi_32_al(void)
 {
 	uint src = OPER_I_32();
 	uint ea = EA_AL_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32300,7 +33268,7 @@ static void m68k_op_subi_32_al(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32324,7 +33292,7 @@ static void m68k_op_subq_8_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32332,7 +33300,7 @@ static void m68k_op_subq_8_ai(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32340,7 +33308,7 @@ static void m68k_op_subq_8_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32348,7 +33316,7 @@ static void m68k_op_subq_8_pi(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32356,7 +33324,7 @@ static void m68k_op_subq_8_pi7(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32364,7 +33332,7 @@ static void m68k_op_subq_8_pi7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32372,7 +33340,7 @@ static void m68k_op_subq_8_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32380,7 +33348,7 @@ static void m68k_op_subq_8_pd(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32388,7 +33356,7 @@ static void m68k_op_subq_8_pd7(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32396,7 +33364,7 @@ static void m68k_op_subq_8_pd7(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32404,7 +33372,7 @@ static void m68k_op_subq_8_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32412,7 +33380,7 @@ static void m68k_op_subq_8_di(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32420,7 +33388,7 @@ static void m68k_op_subq_8_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32428,7 +33396,7 @@ static void m68k_op_subq_8_ix(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32436,7 +33404,7 @@ static void m68k_op_subq_8_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32444,7 +33412,7 @@ static void m68k_op_subq_8_aw(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32452,7 +33420,7 @@ static void m68k_op_subq_8_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_8(res);
@@ -32460,7 +33428,7 @@ static void m68k_op_subq_8_al(void)
 	FLAG_X = FLAG_C = CFLAG_8(res);
 	FLAG_V = VFLAG_SUB_8(src, dst, res);
 
-	m68ki_write_8(ea, FLAG_Z);
+	m68ki_rmw_write(ea,1, FLAG_Z);
 }
 
 
@@ -32492,7 +33460,7 @@ static void m68k_op_subq_16_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32500,7 +33468,7 @@ static void m68k_op_subq_16_ai(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32508,7 +33476,7 @@ static void m68k_op_subq_16_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32516,7 +33484,7 @@ static void m68k_op_subq_16_pi(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32524,7 +33492,7 @@ static void m68k_op_subq_16_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32532,7 +33500,7 @@ static void m68k_op_subq_16_pd(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32540,7 +33508,7 @@ static void m68k_op_subq_16_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32548,7 +33516,7 @@ static void m68k_op_subq_16_di(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32556,7 +33524,7 @@ static void m68k_op_subq_16_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32564,7 +33532,7 @@ static void m68k_op_subq_16_ix(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32572,7 +33540,7 @@ static void m68k_op_subq_16_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32580,7 +33548,7 @@ static void m68k_op_subq_16_aw(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32588,7 +33556,7 @@ static void m68k_op_subq_16_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_16(res);
@@ -32596,7 +33564,7 @@ static void m68k_op_subq_16_al(void)
 	FLAG_X = FLAG_C = CFLAG_16(res);
 	FLAG_V = VFLAG_SUB_16(src, dst, res);
 
-	m68ki_write_16(ea, FLAG_Z);
+	m68ki_rmw_write(ea,2, FLAG_Z);
 }
 
 
@@ -32628,7 +33596,7 @@ static void m68k_op_subq_32_ai(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_AI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32636,7 +33604,7 @@ static void m68k_op_subq_32_ai(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32644,7 +33612,7 @@ static void m68k_op_subq_32_pi(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32652,7 +33620,7 @@ static void m68k_op_subq_32_pi(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32660,7 +33628,7 @@ static void m68k_op_subq_32_pd(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32668,7 +33636,7 @@ static void m68k_op_subq_32_pd(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32676,7 +33644,7 @@ static void m68k_op_subq_32_di(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_DI_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32684,7 +33652,7 @@ static void m68k_op_subq_32_di(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32692,7 +33660,7 @@ static void m68k_op_subq_32_ix(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AY_IX_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32700,7 +33668,7 @@ static void m68k_op_subq_32_ix(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32708,7 +33676,7 @@ static void m68k_op_subq_32_aw(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AW_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32716,7 +33684,7 @@ static void m68k_op_subq_32_aw(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32724,7 +33692,7 @@ static void m68k_op_subq_32_al(void)
 {
 	uint src = (((REG_IR >> 9) - 1) & 7) + 1;
 	uint ea = EA_AL_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src;
 
 	FLAG_N = NFLAG_32(res);
@@ -32732,7 +33700,7 @@ static void m68k_op_subq_32_al(void)
 	FLAG_X = FLAG_C = CFLAG_SUB_32(src, dst, res);
 	FLAG_V = VFLAG_SUB_32(src, dst, res);
 
-	m68ki_write_32(ea, FLAG_Z);
+	m68ki_rmw_write(ea,4, FLAG_Z);
 }
 
 
@@ -32794,7 +33762,7 @@ static void m68k_op_subx_8_mm_ax7(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -32804,7 +33772,7 @@ static void m68k_op_subx_8_mm_ax7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -32812,7 +33780,7 @@ static void m68k_op_subx_8_mm_ay7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -32822,7 +33790,7 @@ static void m68k_op_subx_8_mm_ay7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -32830,7 +33798,7 @@ static void m68k_op_subx_8_mm_axy7(void)
 {
 	uint src = OPER_A7_PD_8();
 	uint ea  = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -32840,7 +33808,7 @@ static void m68k_op_subx_8_mm_axy7(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -32848,7 +33816,7 @@ static void m68k_op_subx_8_mm(void)
 {
 	uint src = OPER_AY_PD_8();
 	uint ea  = EA_AX_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_rmw_read(ea,1);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_8(res);
@@ -32858,7 +33826,7 @@ static void m68k_op_subx_8_mm(void)
 	res = MASK_OUT_ABOVE_8(res);
 	FLAG_Z |= res;
 
-	m68ki_write_8(ea, res);
+	m68ki_rmw_write(ea,1,res);
 }
 
 
@@ -32866,7 +33834,7 @@ static void m68k_op_subx_16_mm(void)
 {
 	uint src = OPER_AY_PD_16();
 	uint ea  = EA_AX_PD_16();
-	uint dst = m68ki_read_16(ea);
+	uint dst = m68ki_rmw_read(ea,2);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_16(res);
@@ -32876,7 +33844,7 @@ static void m68k_op_subx_16_mm(void)
 	res = MASK_OUT_ABOVE_16(res);
 	FLAG_Z |= res;
 
-	m68ki_write_16(ea, res);
+	m68ki_rmw_write(ea,2,res);
 }
 
 
@@ -32884,7 +33852,7 @@ static void m68k_op_subx_32_mm(void)
 {
 	uint src = OPER_AY_PD_32();
 	uint ea  = EA_AX_PD_32();
-	uint dst = m68ki_read_32(ea);
+	uint dst = m68ki_rmw_read(ea,4);
 	uint res = dst - src - XFLAG_AS_1();
 
 	FLAG_N = NFLAG_32(res);
@@ -32894,7 +33862,7 @@ static void m68k_op_subx_32_mm(void)
 	res = MASK_OUT_ABOVE_32(res);
 	FLAG_Z |= res;
 
-	m68ki_write_32(ea, res);
+	m68ki_rmw_write(ea,4,res);
 }
 
 
@@ -32927,7 +33895,7 @@ static void m68k_op_tas_8_d(void)
 static void m68k_op_tas_8_ai(void)
 {
 	uint ea = EA_AY_AI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -32941,14 +33909,14 @@ static void m68k_op_tas_8_ai(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_pi(void)
 {
 	uint ea = EA_AY_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -32962,14 +33930,14 @@ static void m68k_op_tas_8_pi(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_pi7(void)
 {
 	uint ea = EA_A7_PI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -32983,14 +33951,14 @@ static void m68k_op_tas_8_pi7(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_pd(void)
 {
 	uint ea = EA_AY_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33004,14 +33972,14 @@ static void m68k_op_tas_8_pd(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_pd7(void)
 {
 	uint ea = EA_A7_PD_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33025,14 +33993,14 @@ static void m68k_op_tas_8_pd7(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_di(void)
 {
 	uint ea = EA_AY_DI_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33046,14 +34014,14 @@ static void m68k_op_tas_8_di(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_ix(void)
 {
 	uint ea = EA_AY_IX_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33067,14 +34035,14 @@ static void m68k_op_tas_8_ix(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_aw(void)
 {
 	uint ea = EA_AW_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33088,14 +34056,14 @@ static void m68k_op_tas_8_aw(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
 static void m68k_op_tas_8_al(void)
 {
 	uint ea = EA_AL_8();
-	uint dst = m68ki_read_8(ea);
+	uint dst = m68ki_lrmw_read(ea,1);
 	uint allow_writeback;
 
 	FLAG_Z = dst;
@@ -33109,7 +34077,7 @@ static void m68k_op_tas_8_al(void)
        will be needed. */
 	allow_writeback = m68ki_tas_callback();
 
-	if (allow_writeback==1) m68ki_write_8(ea, dst | 0x80);
+	if (allow_writeback==1) m68ki_lrmw_write(ea,1, dst | 0x80);
 }
 
 
@@ -34408,6 +35376,9 @@ static void m68k_op_unpk_16_mm(void)
 
 #define NUM_CPU_TYPES 5
 
+#if M68K_EMULATE_060
+void (*m68ki_060_instruction_jump_table[0x10000])(void);
+#endif
 void  (*m68ki_instruction_jump_table[0x10000])(void); /* opcode handler jump table */
 unsigned char m68ki_cycles[NUM_CPU_TYPES][0x10000]; /* Cycles used by CPU type */
 
@@ -34452,6 +35423,7 @@ static const opcode_handler_struct m68k_opcode_handler_table[] =
 	{m68k_op_ble_8               , 0xff00, 0x6f00, { 10,  10,   6,   6,   6}},
 	{m68k_op_040fpu0_32          , 0xff00, 0xf200, {  0,   0,   0,   0,   0}},
 	{m68k_op_040fpu1_32          , 0xff00, 0xf300, {  0,   0,   0,   0,   0}},
+	{m68k_op_cinv_cpush_40       , 0xff00, 0xf400, {  0,   0,   0,   0,   4}},
 	{m68k_op_btst_32_r_d         , 0xf1f8, 0x0100, {  6,   6,   4,   4,   4}},
 	{m68k_op_movep_16_er         , 0xf1f8, 0x0108, { 16,  16,  12,  12,  12}},
 	{m68k_op_btst_8_r_ai         , 0xf1f8, 0x0110, {  8,   8,   8,   8,   8}},
@@ -35923,6 +36895,10 @@ static const opcode_handler_struct m68k_opcode_handler_table[] =
 	{m68k_op_bfins_32_di         , 0xfff8, 0xefe8, {  0,   0,  22,  22,  22}},
 	{m68k_op_bfins_32_ix         , 0xfff8, 0xeff0, {  0,   0,  24,  24,  24}},
 	{m68k_op_move16_32           , 0xfff8, 0xf620, {  0,   0,   0,   0,   4}},
+	{m68k_op_pflush_32           , 0xfff8, 0xf500, {  0,   0,   0,   0,   4}},
+	{m68k_op_pflush_32           , 0xfff8, 0xf508, {  0,   0,   0,   0,   4}},
+	{m68k_op_pflush_32           , 0xfff8, 0xf528, {  0,   0,   0,   0,   4}},
+	{m68k_op_pflush_32           , 0xfff8, 0xf530, {  0,   0,   0,   0,   4}},
 	{m68k_op_ori_8_pi7           , 0xffff, 0x001f, { 16,  16,   8,   8,   8}},
 	{m68k_op_ori_8_pd7           , 0xffff, 0x0027, { 18,  18,   9,   9,   9}},
 	{m68k_op_ori_8_aw            , 0xffff, 0x0038, { 20,  20,   8,   8,   8}},
@@ -36393,10 +37369,24 @@ static const opcode_handler_struct m68k_opcode_handler_table[] =
 	{m68k_op_bfset_32_al         , 0xffff, 0xeef9, {  0,   0,  24,  24,  24}},
 	{m68k_op_bfins_32_aw         , 0xffff, 0xeff8, {  0,   0,  21,  21,  21}},
 	{m68k_op_bfins_32_al         , 0xffff, 0xeff9, {  0,   0,  21,  21,  21}},
+	{m68k_op_pflush_32           , 0xffff, 0xf510, {  0,   0,   0,   0,   4}},
 	{m68k_op_pflush_32           , 0xffff, 0xf518, {  0,   0,   0,   0,   4}},
 	{0, 0, 0, {0, 0, 0, 0, 0}}
 };
 
+
+#if M68K_EMULATE_060 && defined(PX68K_INSTRUCTION_TRACE)
+/* Native harness audit of the actual built table, not the generator input. */
+unsigned m68ki_060_dispatch_class(unsigned op)
+{
+    void (*handler)(void) = m68ki_060_instruction_jump_table[op & 0xffff];
+    if(handler == m68k_op_illegal) return 4;
+    if(handler == m68k_op_1010) return 10;
+    if(handler == m68k_op_1111) return 11;
+    if(handler == m68ki_060_unimplemented_integer) return 61;
+    return 0;
+}
+#endif
 
 /* Build the opcode handler jump table */
 void m68ki_build_opcode_table(void)
@@ -36502,6 +37492,21 @@ void m68ki_build_opcode_table(void)
 			m68ki_cycles[k][ostruct->match] = ostruct->cycles[k];
 		ostruct++;
 	}
+#if M68K_EMULATE_060
+    {
+        static const struct { unsigned first, last; void (*handler)(void); } overrides[] = {
+#include "m68k060_dispatch.inc"
+        };
+        unsigned row, op;
+        for(op = 0; op < 0x10000; ++op)
+            m68ki_060_instruction_jump_table[op] = m68ki_instruction_jump_table[op];
+        for(row = 0; row < sizeof(overrides)/sizeof(overrides[0]); ++row)
+            for(op = overrides[row].first; op <= overrides[row].last; ++op)
+                m68ki_060_instruction_jump_table[op] = overrides[row].handler;
+        m68ki_060_instruction_jump_table[0x4ac8] = m68k_op_060_halt;
+        m68ki_060_instruction_jump_table[0x4acc] = m68k_op_060_pulse;
+    }
+#endif
 }
 
 

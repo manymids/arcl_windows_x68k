@@ -2,7 +2,7 @@
 
 	m68000.c
 
-	M68000 CPU•§•Û•ø•’•ß°º•π¥ÿøÙ
+	M68000 CPU„Ç§„É≥„Çø„Éï„Çß„Éº„ÇπÈñ¢Êï∞
 
 ******************************************************************************/
 
@@ -15,12 +15,22 @@ struct Cyclone m68k;
 #elif defined (HAVE_MUSASHI)
 #include "musashi/m68k.h"
 #include "musashi/m68kcpu.h"
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+#include "musashi/m68k030_atc.h"
+extern m68k030_atc *m68ki_030_test_atc_state(void);
+#endif
 #endif /* HAVE_C68K */ /* HAVE_MUSASHI */
 
 #include "../x68k/x68kmemory.h"
+#include "../libretro/prop.h"
+#if defined(PX68K_STANDALONE_FRONTEND)
+#include "px68k_frontend_cpu.h"
+#endif
 
+#if !defined(PX68K_DUAL_CPU)
 int m68000_ICountBk;
 int ICount;
+#endif
 
 int m68000_StateAction(StateMem *sm, int load, int data_only)
 {
@@ -118,8 +128,79 @@ int m68000_StateAction(StateMem *sm, int load, int data_only)
 		SFVAR(m68ki_cpu.stopped),
 		SFVAR(m68ki_remaining_cycles),
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		SFVAR(m68ki_cpu.vbr),
+		SFVAR(m68ki_cpu.sfc),
+		SFVAR(m68ki_cpu.dfc),
+		SFVAR(m68ki_cpu.mmu_tc),
+		SFVAR(m68ki_cpu.mmu_crp_aptr),
+		SFVAR(m68ki_cpu.mmu_crp_limit),
+		SFVAR(m68ki_cpu.mmu_srp_aptr),
+		SFVAR(m68ki_cpu.mmu_srp_limit),
+		SFVAR(m68ki_cpu.mmu030_tt0),
+		SFVAR(m68ki_cpu.mmu030_tt1),
+		SFVAR(m68ki_cpu.mmu_sr),
+		SFVAR(m68ki_cpu.pmmu_enabled),
+		SFVAR(m68ki_cpu.mmu030_resume_pc),
+		SFVAR(m68ki_cpu.mmu030_resume_address),
+		SFVAR(m68ki_cpu.mmu030_resume_value),
+		SFVAR(m68ki_cpu.mmu030_resume_meta),
+		SFVAR(m68ki_cpu.mmu030_replay_address),
+		SFVAR(m68ki_cpu.mmu030_replay_value),
+		SFVAR(m68ki_cpu.mmu030_replay_meta),
+		SFVAR(m68ki_cpu.mmu030_replay2_address),
+		SFVAR(m68ki_cpu.mmu030_replay2_value),
+		SFVAR(m68ki_cpu.mmu030_replay2_meta),
+		SFVAR(m68ki_cpu.mmu030_replay_run_base),
+		SFVAR(m68ki_cpu.mmu030_replay_run_meta),
+		SFVAR(m68ki_cpu.mmu030_replay_run_count),
+		SFVAR(m68ki_cpu.mmu030_replay_run_index),
+		SFARRAYN(m68ki_cpu.mmu030_replay_run_values, sizeof(m68ki_cpu.mmu030_replay_run_values), "MMU030_REPLAY_RUN"),
+		SFARRAYN(m68ki_cpu.mmu030_restart_pool, sizeof(m68ki_cpu.mmu030_restart_pool), "MMU030_RESTART_POOL"),
+		SFVAR(m68ki_cpu.mmu030_restart_generation),
+		SFARRAYN(m68ki_cpu.mmu030_suspended, sizeof(m68ki_cpu.mmu030_suspended), "MMU030_SUSPENDED"),
+		SFARRAYN(m68ki_cpu.mmu030_deferred_trace, sizeof(m68ki_cpu.mmu030_deferred_trace), "MMU030_DEFERRED_TRACE"),
+		SFVAR(m68ki_cpu.mmu030_replay_journal_count),
+		SFVAR(m68ki_cpu.mmu030_replay_journal_index),
+		SFVAR(m68ki_cpu.mmu030_manual_pc),
+		SFVAR(m68ki_cpu.mmu030_manual_address),
+		SFVAR(m68ki_cpu.mmu030_manual_value),
+		SFVAR(m68ki_cpu.mmu030_manual_meta),
+		SFVAR(m68ki_cpu.mmu030_manual_fetch_pc),
+		SFVAR(m68ki_cpu.mmu030_manual_fetch_address),
+		SFVAR(m68ki_cpu.mmu030_manual_fetch_value),
+		SFVAR(m68ki_cpu.mmu030_manual_fetch_valid),
+		SFARRAYN(m68ki_cpu.mmu030_replay_journal, sizeof(m68ki_cpu.mmu030_replay_journal), "MMU030_REPLAY_JOURNAL"),
+		SFARRAYN(m68ki_030_test_atc_state(), sizeof(m68k030_atc), "MMU030_ATC"),
+#endif
+
 		SFEND
 	};
+
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* Older named state chunks lack MMU fields; default them before loading. */
+	if (load) {
+		m68ki_cpu.vbr=m68ki_cpu.sfc=m68ki_cpu.dfc=0;
+		m68ki_cpu.mmu_tc=m68ki_cpu.mmu_crp_aptr=m68ki_cpu.mmu_crp_limit=0;
+		m68ki_cpu.mmu_srp_aptr=m68ki_cpu.mmu_srp_limit=0;
+		m68ki_cpu.mmu030_tt0=m68ki_cpu.mmu030_tt1=0;
+		m68ki_cpu.mmu_sr=0; m68ki_cpu.pmmu_enabled=0;
+		m68ki_cpu.mmu030_split_meta=m68ki_cpu.mmu030_resume_meta=0;
+		m68ki_cpu.mmu030_resume_pc=m68ki_cpu.mmu030_resume_address=m68ki_cpu.mmu030_resume_value=0;
+		m68ki_cpu.mmu030_read_count=m68ki_cpu.mmu030_replay_address=m68ki_cpu.mmu030_replay_value=m68ki_cpu.mmu030_replay_meta=0;
+		m68ki_cpu.mmu030_replay2_address=m68ki_cpu.mmu030_replay2_value=m68ki_cpu.mmu030_replay2_meta=0;
+		m68ki_cpu.mmu030_replay_run_count=m68ki_cpu.mmu030_replay_run_index=0;
+		m68ki_cpu.mmu030_restart_generation=0;
+		m68ki_cpu.mmu030_interrupt_token=0;
+		m68ki_cpu.mmu030_journal_count=m68ki_cpu.mmu030_replay_journal_count=m68ki_cpu.mmu030_replay_journal_index=0;
+		m68ki_cpu.mmu030_manual_pc=m68ki_cpu.mmu030_manual_address=m68ki_cpu.mmu030_manual_value=m68ki_cpu.mmu030_manual_meta=0;
+		m68ki_cpu.mmu030_manual_fetch_pc=m68ki_cpu.mmu030_manual_fetch_address=m68ki_cpu.mmu030_manual_fetch_value=m68ki_cpu.mmu030_manual_fetch_valid=0;
+		memset(m68ki_cpu.mmu030_restart_pool,0,sizeof(m68ki_cpu.mmu030_restart_pool));
+		memset(m68ki_cpu.mmu030_suspended,0,sizeof(m68ki_cpu.mmu030_suspended));
+		memset(m68ki_cpu.mmu030_deferred_trace,0,sizeof(m68ki_cpu.mmu030_deferred_trace));
+		memset(m68ki_030_test_atc_state(),0,sizeof(m68k030_atc));
+	}
+#endif
 
 	if (!load)
 	{
@@ -199,45 +280,113 @@ unsigned int MyCheckPc(unsigned int pc)
 }
 
 #elif defined (HAVE_MUSASHI)
-uint32_t m68k_read_memory_8(uint32_t address)
+#if M68K_EMULATE_060
+/* The shared X68000 word/long accessors reject odd addresses before memory
+ * or watchpoint dispatch. A 060 permits unaligned ordinary data: use ordered
+ * byte accesses, applying the machine bus mask to each beat. MMU/fault restart
+ * semantics remain outside this frontend bridge (P4). */
+static uint32_t musashi060_read_unaligned(uint32_t address, unsigned size)
 {
-	return (uint32_t) cpu_readmem24(address);
+	uint32_t value = 0;
+	unsigned i;
+	for (i = 0; i < size; ++i)
+		value = (value << 8) | cpu_readmem24((address + i) & m68ki_cpu.address_mask);
+	return value;
 }
 
-void m68k_write_memory_8(uint32_t address, uint32_t data)
+static void musashi060_write_unaligned(uint32_t address, uint32_t value, unsigned size)
 {
-	cpu_writemem24(address, data);
+	unsigned i;
+	for (i = 0; i < size; ++i)
+		cpu_writemem24((address + i) & m68ki_cpu.address_mask,
+		                (value >> (8 * (size - 1 - i))) & 0xff);
 }
-
-uint32_t m68k_read_memory_16(uint32_t address)
-{
-	return (uint32_t) cpu_readmem24_word(address);
+#endif
+#if M68K_EMULATE_060_FPU
+#include "../x68k/fpu060_bus_map.h"
+static void musashi_fp_bus_halted(const m68k_fpu060_bus_diagnostic *d) {
+    if(log_cb) log_cb(RETRO_LOG_ERROR,
+        "[060 FPU] CPU halted: unsafe bus replay pc=%08x logical=%08x fslw=%08x physical=%08x known=%u kind=%u width=%u write=%u attempts=%u completed=%u unsafe=%u/%u\n",
+        d->instruction_pc,d->fault_address,d->fslw,d->physical_address,d->physical_known,
+        d->bus_kind,d->width,d->write,d->attempts,d->completed,d->unsafe_attempts,d->unsafe_completed);
 }
-
-void m68k_write_memory_16(uint32_t address, uint32_t data)
-{
-	cpu_writemem24_word(address, data);
+static void musashi_fp_bus_begin(uint32_t a,unsigned n,unsigned wr) {
+    unsigned kind;
+    uint32_t ram;
+    /* begin/end are no-ops while observation is inactive. Keep actual guest
+     * accesses unchanged; opword (2) and FPU (1) still observe every transfer. */
+    if(!m68ki_cpu.fpu060_bus_tracking) return;
+    ram=MEM ? (uint32_t)Config.ram_size : 0;
+    if(px68k_fpu060_bus_main_ram(a,n,ram)) kind=M68K_FPU060_BUS_RAM;
+    else kind=px68k_fpu060_bus_classify(a,n,ram,
+        px68k_extmem_active(),px68k_localmem_active() ? px68k_localmem_size() : 0);
+    m68k_fpu060_bus_begin(a,n,wr,kind);
 }
-
-uint32_t m68k_read_memory_32(uint32_t address)
-{
-	return (uint32_t) cpu_readmem24_dword(address);
+#define MUSASHI_FP_BUS_BEGIN(a,n,w) musashi_fp_bus_begin(a,n,w)
+#define MUSASHI_FP_BUS_END() do { if(m68ki_cpu.fpu060_bus_tracking) m68k_fpu060_bus_end(); } while(0)
+#else
+#define MUSASHI_FP_BUS_BEGIN(a,n,w) ((void)0)
+#define MUSASHI_FP_BUS_END() ((void)0)
+#endif
+uint32_t m68k_read_memory_8(uint32_t address) {
+    uint32_t value;
+    MUSASHI_FP_BUS_BEGIN(address,1,0);
+    value=(uint32_t)cpu_readmem24(address);
+    MUSASHI_FP_BUS_END();return value;
 }
-
-void m68k_write_memory_32(uint32_t address, uint32_t data)
-{
-	cpu_writemem24_dword(address, data);
+void m68k_write_memory_8(uint32_t address,uint32_t data) {
+    MUSASHI_FP_BUS_BEGIN(address,1,1);
+    cpu_writemem24(address,data);
+    MUSASHI_FP_BUS_END();
+}
+uint32_t m68k_read_memory_16(uint32_t address) {
+    uint32_t value;
+    MUSASHI_FP_BUS_BEGIN(address,2,0);
+#if M68K_EMULATE_060
+    if((address&1) && CPU_TYPE_IS_060(CPU_TYPE)) value=musashi060_read_unaligned(address,2);
+    else
+#endif
+    value=(uint32_t)cpu_readmem24_word(address);
+    MUSASHI_FP_BUS_END();return value;
+}
+void m68k_write_memory_16(uint32_t address,uint32_t data) {
+    MUSASHI_FP_BUS_BEGIN(address,2,1);
+#if M68K_EMULATE_060
+    if((address&1) && CPU_TYPE_IS_060(CPU_TYPE)) musashi060_write_unaligned(address,data,2);
+    else
+#endif
+    cpu_writemem24_word(address,data);
+    MUSASHI_FP_BUS_END();
+}
+uint32_t m68k_read_memory_32(uint32_t address) {
+    uint32_t value;
+    MUSASHI_FP_BUS_BEGIN(address,4,0);
+#if M68K_EMULATE_060
+    if((address&1) && CPU_TYPE_IS_060(CPU_TYPE)) value=musashi060_read_unaligned(address,4);
+    else
+#endif
+    value=(uint32_t)cpu_readmem24_dword(address);
+    MUSASHI_FP_BUS_END();return value;
+}
+void m68k_write_memory_32(uint32_t address,uint32_t data) {
+    MUSASHI_FP_BUS_BEGIN(address,4,1);
+#if M68K_EMULATE_060
+    if((address&1) && CPU_TYPE_IS_060(CPU_TYPE)) musashi060_write_unaligned(address,data,4);
+    else
+#endif
+    cpu_writemem24_dword(address,data);
+    MUSASHI_FP_BUS_END();
 }
 
 #endif /* HAVE_CYCLONE */ /* HAVE_MUSASHI */
 
 
 /******************************************************************************
-	M68000•§•Û•ø•’•ß°º•π¥ÿøÙ
+	M68000„Ç§„É≥„Çø„Éï„Çß„Éº„ÇπÈñ¢Êï∞
 ******************************************************************************/
 
 /*--------------------------------------------------------
-	CPUΩÈ¥¸≤Ω
+	CPUÂàùÊúüÂåñ
 --------------------------------------------------------*/
 #if !defined (HAVE_MUSASHI)
 int32_t my_irqh_callback(int32_t level);
@@ -267,6 +416,9 @@ void m68000_init(void)
 
 #elif defined (HAVE_C68K)
     C68k_Init(&C68K, my_irqh_callback);
+#if defined(PX68K_STANDALONE_FRONTEND) && !defined(PX68K_DUAL_CPU)
+    px68k_frontend_apply_machine();
+#endif
     C68k_Set_ReadB(&C68K, cpu_readmem24);
     C68k_Set_ReadW(&C68K, cpu_readmem24_word);
     C68k_Set_WriteB(&C68K, cpu_writemem24);
@@ -279,14 +431,29 @@ void m68000_init(void)
     C68k_Set_Fetch(&C68K, 0xf00000, 0xfbffff, (uintptr_t)FONT);
     C68k_Set_Fetch(&C68K, 0xfc0000, 0xffffff, (uintptr_t)IPL);
 #elif defined (HAVE_MUSASHI)
-    m68k_set_cpu_type(M68K_CPU_TYPE_68000);
     m68k_init();
+#if M68K_EMULATE_060_FPU
+    m68k_set_fpu060_bus_halt_callback(musashi_fp_bus_halted);
+#endif
+#if defined(PX68K_DUAL_CPU)
+    if ((Config.XVIMode & 3) == 3)
+        m68k_set_cpu_type(M68K_CPU_TYPE_68030);
+    else
+        m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+    m68ki_cpu.address_mask = 0x00ffffffu;
+#else
+    /* Boot with model that matches machine mode to avoid runtime switching. */
+    if ((Config.XVIMode & 3) == 3)
+        m68k_set_cpu_type(M68K_CPU_TYPE_68030);
+    else
+        m68k_set_cpu_type(M68K_CPU_TYPE_68000);
+#endif
 #endif /* HAVE_C68K */ /* HAVE_MUSASHI */
 }
 
 
 /*--------------------------------------------------------
-	CPU•Í•ª•√•»
+	CPU„É™„Çª„ÉÉ„Éà
 --------------------------------------------------------*/
 
 void m68000_reset(void)
@@ -304,7 +471,7 @@ void m68000_reset(void)
 
 
 /*--------------------------------------------------------
-	CPUƒ‰ªﬂ
+	CPUÂÅúÊ≠¢
 --------------------------------------------------------*/
 
 void m68000_exit(void)
@@ -313,7 +480,7 @@ void m68000_exit(void)
 
 
 /*--------------------------------------------------------
-	CPUº¬π‘
+	CPUÂÆüË°å
 --------------------------------------------------------*/
 
 int m68000_execute(int cycles)
@@ -332,7 +499,7 @@ int m68000_execute(int cycles)
 
 
 /*--------------------------------------------------------
-	≥‰§Íπ˛§ﬂΩËÕ˝
+	Ââ≤„ÇäËæº„ÅøÂá¶ÁêÜ
 --------------------------------------------------------*/
 
 void m68000_set_irq_line(int irqline, int state)
@@ -347,7 +514,7 @@ void m68000_set_irq_line(int irqline, int state)
 }
 
 /*--------------------------------------------------------
-	•Ï•∏•π•øºË∆¿
+	„É¨„Ç∏„Çπ„ÇøÂèñÂæó
 --------------------------------------------------------*/
 
 uint32_t m68000_get_reg(int regnum)
@@ -406,7 +573,29 @@ uint32_t m68000_get_reg(int regnum)
 #elif defined (HAVE_MUSASHI)
 	switch (regnum)
 	{
+#if M68K_EMULATE_060
+    case M68K_TC: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_MMU_TC : 0;
+    case M68K_URP: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_URP : 0;
+    case M68K_SRP: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_SRP040 : 0;
+    case M68K_ITT0: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_ITT0 : 0;
+    case M68K_ITT1: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_ITT1 : 0;
+    case M68K_DTT0: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_DTT0 : 0;
+    case M68K_DTT1: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_DTT1 : 0;
+    case M68K_PCR: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_PCR : 0;
+    case M68K_FPCR: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_FPCR : 0;
+    case M68K_FPSR: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_FPSR : 0;
+    case M68K_FPIAR: return CPU_TYPE_IS_060(CPU_TYPE) ? REG_FPIAR : 0;
+#endif
 	case M68K_PC:  return m68k_get_reg(NULL, M68K_REG_PC);
+	case M68K_SP:  return m68k_get_reg(NULL, M68K_REG_SP);
+	case M68K_ISP: return m68k_get_reg(NULL, M68K_REG_ISP);
+	case M68K_VBR: return m68k_get_reg(NULL, M68K_REG_VBR);
+	case M68K_SFC: return m68k_get_reg(NULL, M68K_REG_SFC);
+	case M68K_DFC: return m68k_get_reg(NULL, M68K_REG_DFC);
+	case M68K_CACR: return m68k_get_reg(NULL, M68K_REG_CACR);
+	case M68K_CAAR: return m68k_get_reg(NULL, M68K_REG_CAAR);
+	case M68K_PREF_ADDR: return m68k_get_reg(NULL, M68K_REG_PREF_ADDR);
+	case M68K_PREF_DATA: return m68k_get_reg(NULL, M68K_REG_PREF_DATA);
 	case M68K_USP: return m68k_get_reg(NULL, M68K_REG_USP);
 	case M68K_MSP: return m68k_get_reg(NULL, M68K_REG_MSP);
 	case M68K_SR:  return m68k_get_reg(NULL, M68K_REG_SR);
@@ -434,7 +623,7 @@ uint32_t m68000_get_reg(int regnum)
 
 
 /*--------------------------------------------------------
-	•Ï•∏•π•ø¿ﬂƒÍ
+	„É¨„Ç∏„Çπ„ÇøË®≠ÂÆö
 --------------------------------------------------------*/
 
 void m68000_set_reg(int regnum, uint32_t val)
@@ -497,6 +686,15 @@ void m68000_set_reg(int regnum, uint32_t val)
 	switch (regnum)
 	{
 	case M68K_PC:  m68k_set_reg(M68K_REG_PC, val); break;
+	case M68K_SP:  m68k_set_reg(M68K_REG_SP, val); break;
+	case M68K_ISP: m68k_set_reg(M68K_REG_ISP, val); break;
+	case M68K_VBR: m68k_set_reg(M68K_REG_VBR, val); break;
+	case M68K_SFC: m68k_set_reg(M68K_REG_SFC, val); break;
+	case M68K_DFC: m68k_set_reg(M68K_REG_DFC, val); break;
+	case M68K_CACR: m68k_set_reg(M68K_REG_CACR, val); break;
+	case M68K_CAAR: m68k_set_reg(M68K_REG_CAAR, val); break;
+	case M68K_PREF_ADDR: m68k_set_reg(M68K_REG_PREF_ADDR, val); break;
+	case M68K_PREF_DATA: m68k_set_reg(M68K_REG_PREF_DATA, val); break;
 	case M68K_USP: m68k_set_reg(M68K_REG_USP, val); break;
 	case M68K_MSP: m68k_set_reg(M68K_REG_MSP, val); break;
 	case M68K_SR:  m68k_set_reg(M68K_REG_SR, val); break;
@@ -524,7 +722,7 @@ void m68000_set_reg(int regnum, uint32_t val)
 
 
 /*------------------------------------------------------
-	•ª°º•÷/•Ì°º•… •π•∆°º•»
+	„Çª„Éº„Éñ/„É≠„Éº„Éâ „Çπ„ÉÜ„Éº„Éà
 ------------------------------------------------------*/
 
 #ifdef SAVE_STATE

@@ -57,11 +57,44 @@ signed int my_irqh_callback(signed int level);
 /* ======================================================================== */
 
 /* Turn ON if you want to use the following M68K variants */
-#define M68K_EMULATE_010            OPT_OFF
+/*
+ * M68K_EMULATE_010 must be ON whenever 020/030 are enabled.  With it OFF,
+ * CPU_TYPE_IS_010_LESS collapses to CPU_TYPE_IS_020_LESS which is hardwired
+ * to 1, so m68ki_get_ea_ix() always takes the 68000/010 path and silently
+ * drops the index scale factor.  Newer iplrom30 uses
+ *   and.b (-5,pc,d0.w*2),d0
+ * as a 68010-vs-68020 probe; without scale it concludes "68010" and skips
+ * CACR / CALLM / PMMU detection.
+ */
+#define M68K_EMULATE_010            OPT_ON
 #define M68K_EMULATE_EC020          OPT_OFF
-#define M68K_EMULATE_020            OPT_OFF
-#define M68K_EMULATE_030            OPT_OFF
-#define M68K_EMULATE_040            OPT_OFF
+/*
+ * The 68030 is a superset of the 68020 instruction set (TRAPcc, bitfields,
+ * long Bcc, CAS, etc.).  With M68K_EMULATE_020 OFF the CPU_TYPE_IS_020_PLUS /
+ * _EC020_PLUS / _010_PLUS macros collapse to 0, so those instructions wrongly
+ * raise an illegal-instruction trap even on a 68030 (e.g. iplrom30's TRAPF at
+ * $FF0D64 CPU-detection probe).  Enable 020 so the *_PLUS macros include the
+ * 030 types and 020-era opcodes execute natively as MAME does.
+ */
+#define M68K_EMULATE_020            OPT_ON
+#define M68K_EMULATE_030            OPT_ON
+/*
+ * Scope A (ISA-only 68040): enable so CPU_TYPE_IS_040_PLUS is real when
+ * m68k_set_cpu_type(M68K_CPU_TYPE_68040) is used.  The Windows frontend still
+ * wires only 68000/68030; this does not add --cpu 68040 by itself.
+ */
+#define M68K_EMULATE_040            OPT_ON
+
+/* Experimental 060 is opt-in until integer/FPU/MMU acceptance is complete. */
+#ifndef M68K_EMULATE_060
+#define M68K_EMULATE_060            OPT_OFF
+#endif
+#ifndef M68K_EMULATE_060_FPU
+#define M68K_EMULATE_060_FPU        OPT_OFF
+#endif
+#if M68K_EMULATE_060_FPU && !M68K_EMULATE_060
+#error 68060 FPU requires M68K_EMULATE_060
+#endif
 
 
 /* If ON, the CPU will call m68k_read_immediate_xx() for immediate addressing
@@ -98,7 +131,7 @@ signed int my_irqh_callback(signed int level);
  * You should put OPT_SPECIFY_HANDLER here if you cant to use it, otherwise it will
  * use a dummy default handler and you'll have to call m68k_set_illg_instr_callback explicitely
  */
-#define M68K_ILLG_HAS_CALLBACK	    OPT_OFF
+#define M68K_ILLG_HAS_CALLBACK	    OPT_ON
 #define M68K_ILLG_CALLBACK(opcode)  op_illg(opcode)
 
 /* If ON, CPU will call the set fc callback on every memory access to
@@ -107,7 +140,11 @@ signed int my_irqh_callback(signed int level);
  * want to properly emulate the m68010 or higher. (moves uses function codes
  * to read/write data from different address spaces)
  */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+#define M68K_EMULATE_FC             OPT_ON
+#else
 #define M68K_EMULATE_FC             OPT_OFF
+#endif
 #define M68K_SET_FC_CALLBACK(A)     your_set_fc_handler_function(A)
 
 /* If ON, CPU will call the pc changed callback when it changes the PC by a
@@ -121,7 +158,13 @@ signed int my_irqh_callback(signed int level);
 /* If ON, CPU will call the instruction hook callback before every
  * instruction.
  */
+/* Standalone Windows keeps a null-checked hook for optional F9/F10 debug
+ * tracing. PX68K_INSTRUCTION_TRACE alone also enables it for other builds. */
+#if defined(PX68K_STANDALONE_FRONTEND) || defined(PX68K_INSTRUCTION_TRACE)
+#define M68K_INSTRUCTION_HOOK       OPT_ON
+#else
 #define M68K_INSTRUCTION_HOOK       OPT_OFF
+#endif
 #define M68K_INSTRUCTION_CALLBACK(pc) your_instruction_hook_function(pc)
 
 
@@ -146,7 +189,7 @@ signed int my_irqh_callback(signed int level);
 
 /* Emulate PMMU : if you enable this, there will be a test to see if the current chip has some enabled pmmu added to every memory access,
  * so enable this only if it's useful */
-#define M68K_EMULATE_PMMU   OPT_OFF
+#define M68K_EMULATE_PMMU   OPT_ON
 
 /* ----------------------------- COMPATIBILITY ---------------------------- */
 

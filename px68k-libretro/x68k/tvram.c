@@ -10,6 +10,8 @@
 #include	"crtc.h"
 #include	"palette.h"
 #include	"m68000.h"
+#include "../libretro/prop.h"
+
 #include	"tvram.h"
 
 uint8_t	TVRAM[0x80000];
@@ -41,6 +43,18 @@ int TVRAM_StateAction(StateMem *sm, int load, int data_only)
 
 void TVRAM_SetAllDirty(void) { memset(TextDirtyLine, 1, 1024); }
 void TVRAM_Cleanup(void)     { }
+
+int TVRAM_CpuBusOpen(void)
+{
+	/*
+	 * X68030 text VRAM decode is gated by CRTC reg $2B bits 4-7 (plane enables).
+	 * TVRAM_Write() already ignores stores when all are clear; on hardware the
+	 * whole $E00000 window NACKs until the controller is opened (IPL $FF1742).
+	 */
+	if ((Config.XVIMode & 3) != 3)
+		return 1;
+	return (CRTC_Regs[0x2b] & 0xf0u) != 0;
+}
 
 void TVRAM_Init(void)
 {

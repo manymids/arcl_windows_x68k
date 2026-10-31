@@ -11,4 +11,6 @@ uint8_t FASTCALL SysPort_Read(uint32_t adr);
 void FASTCALL SysPort_Write(uint32_t adr, uint8_t data);
 int SysPort_StateAction(StateMem *sm, int load, int data_only);
 
+uint8_t SysPort_GetContrast(void);
+
 #endif /* _WINX68K_SYSPORT_H */

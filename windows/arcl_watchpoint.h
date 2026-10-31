@@ -27,6 +27,7 @@ enum {
  * access, watchpoints active or not. Must stay cheap when idle. */
 void arcl_watchpoint_on_read(uint32_t addr, uint8_t value);
 void arcl_watchpoint_on_write(uint32_t addr, uint8_t value);
+int  arcl_watchpoint_is_active(void);
 
 void arcl_watchpoint_init(void);
 void arcl_watchpoint_shutdown(void);

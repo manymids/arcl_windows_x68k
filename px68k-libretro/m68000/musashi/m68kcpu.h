@@ -38,6 +38,9 @@ extern "C" {
 #endif
 
 #include "m68k.h"
+#if M68K_EMULATE_060
+#include "m68k060_mmu.h"
+#endif
 
 #include <limits.h>
 
@@ -187,6 +190,7 @@ typedef uint32 uint64;
 #define CPU_TYPE_LC040  (0x00000100)
 #define CPU_TYPE_040    (0x00000200)
 #define CPU_TYPE_SCC070 (0x00000400)
+#define CPU_TYPE_060    (0x00000800)
 
 /* Different ways to stop the CPU */
 #define STOP_LEVEL_STOP 1
@@ -343,12 +347,30 @@ typedef uint32 uint64;
 #define REG_DFC          m68ki_cpu.dfc
 #define REG_CACR         m68ki_cpu.cacr
 #define REG_CAAR         m68ki_cpu.caar
+#define REG_PCR          m68ki_cpu.pcr
+#define REG_BUSCR        m68ki_cpu.buscr
 #define REG_IR           m68ki_cpu.ir
 
 #define REG_FP           m68ki_cpu.fpr
 #define REG_FPCR         m68ki_cpu.fpcr
 #define REG_FPSR         m68ki_cpu.fpsr
 #define REG_FPIAR        m68ki_cpu.fpiar
+#define REG_MMU_TC       m68ki_cpu.mmu_tc
+#define REG_MMU_SR       m68ki_cpu.mmu_sr
+#define REG_MMU_SR_040   m68ki_cpu.mmu_sr_040
+#define REG_URP          m68ki_cpu.mmu_urp_aptr
+#define REG_SRP040       m68ki_cpu.mmu_srp040_aptr
+#define REG_ITT0         m68ki_cpu.mmu_itt0
+#define REG_ITT1         m68ki_cpu.mmu_itt1
+#define REG_DTT0         m68ki_cpu.mmu_dtt0
+#define REG_DTT1         m68ki_cpu.mmu_dtt1
+
+/* 68040 TTRx enable bit (MAME M68K_MMU_TT_ENABLE) */
+#define M68K_MMU_TT_ENABLE       0x8000u
+#define M68K_MMU_SR_040_B        0x0800u
+#define M68K_MMU_SR_040_W        0x0004u
+#define M68K_MMU_SR_040_T        0x0002u
+#define M68K_MMU_SR_040_R        0x0001u
 
 #define FLAG_T1          m68ki_cpu.t1_flag
 #define FLAG_T0          m68ki_cpu.t0_flag
@@ -404,32 +426,41 @@ typedef uint32 uint64;
 /* These defines are dependant on the configuration defines in m68kconf.h */
 
 /* Disable certain comparisons if we're not using all CPU types */
-#if M68K_EMULATE_040
-#define CPU_TYPE_IS_040_PLUS(A)    ((A) & (CPU_TYPE_040 | CPU_TYPE_EC040))
-	#define CPU_TYPE_IS_040_LESS(A)    1
+#if M68K_EMULATE_060
+#define CPU_TYPE_IS_060(A) ((A) & CPU_TYPE_060)
 #else
-	#define CPU_TYPE_IS_040_PLUS(A)    0
-	#define CPU_TYPE_IS_040_LESS(A)    1
+#define CPU_TYPE_IS_060(A) 0
+#endif
+
+/* 040_VARIANT selects the old MMU/FPU implementation; PLUS is shared ISA. */
+#if M68K_EMULATE_040
+#define CPU_TYPE_IS_040_VARIANT(A) ((A) & (CPU_TYPE_040 | CPU_TYPE_EC040 | CPU_TYPE_LC040))
+#define CPU_TYPE_IS_040_PLUS(A)    (CPU_TYPE_IS_040_VARIANT(A) || CPU_TYPE_IS_060(A))
+	#define CPU_TYPE_IS_040_LESS(A)    (!CPU_TYPE_IS_060(A))
+#else
+#define CPU_TYPE_IS_040_VARIANT(A) 0
+	#define CPU_TYPE_IS_040_PLUS(A)    CPU_TYPE_IS_060(A)
+	#define CPU_TYPE_IS_040_LESS(A)    (!CPU_TYPE_IS_060(A))
 #endif
 
 #if M68K_EMULATE_030
-#define CPU_TYPE_IS_030_PLUS(A)    ((A) & (CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040))
-#define CPU_TYPE_IS_030_LESS(A)    1
+#define CPU_TYPE_IS_030_PLUS(A)    (((A) & (CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040 | CPU_TYPE_LC040)) || CPU_TYPE_IS_060(A))
+#define CPU_TYPE_IS_030_LESS(A)    (!CPU_TYPE_IS_060(A))
 #else
-#define CPU_TYPE_IS_030_PLUS(A)	0
-#define CPU_TYPE_IS_030_LESS(A)    1
+#define CPU_TYPE_IS_030_PLUS(A)	CPU_TYPE_IS_060(A)
+#define CPU_TYPE_IS_030_LESS(A)    (!CPU_TYPE_IS_060(A))
 #endif
 
 #if M68K_EMULATE_020
-#define CPU_TYPE_IS_020_PLUS(A)    ((A) & (CPU_TYPE_020 | CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040))
-	#define CPU_TYPE_IS_020_LESS(A)    1
+#define CPU_TYPE_IS_020_PLUS(A)    (((A) & (CPU_TYPE_020 | CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040 | CPU_TYPE_LC040)) || CPU_TYPE_IS_060(A))
+	#define CPU_TYPE_IS_020_LESS(A)    (!CPU_TYPE_IS_060(A))
 #else
-	#define CPU_TYPE_IS_020_PLUS(A)    0
-	#define CPU_TYPE_IS_020_LESS(A)    1
+	#define CPU_TYPE_IS_020_PLUS(A)    CPU_TYPE_IS_060(A)
+	#define CPU_TYPE_IS_020_LESS(A)    (!CPU_TYPE_IS_060(A))
 #endif
 
 #if M68K_EMULATE_EC020
-#define CPU_TYPE_IS_EC020_PLUS(A)  ((A) & (CPU_TYPE_EC020 | CPU_TYPE_020 | CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040))
+#define CPU_TYPE_IS_EC020_PLUS(A)  (((A) & (CPU_TYPE_EC020 | CPU_TYPE_020 | CPU_TYPE_030 | CPU_TYPE_EC030 | CPU_TYPE_040 | CPU_TYPE_EC040 | CPU_TYPE_LC040)) || CPU_TYPE_IS_060(A))
 	#define CPU_TYPE_IS_EC020_LESS(A)  ((A) & (CPU_TYPE_000 | CPU_TYPE_010 | CPU_TYPE_EC020))
 #else
 	#define CPU_TYPE_IS_EC020_PLUS(A)  CPU_TYPE_IS_020_PLUS(A)
@@ -438,7 +469,7 @@ typedef uint32 uint64;
 
 #if M68K_EMULATE_010
 	#define CPU_TYPE_IS_010(A)         ((A) == CPU_TYPE_010)
-#define CPU_TYPE_IS_010_PLUS(A)    ((A) & (CPU_TYPE_010 | CPU_TYPE_EC020 | CPU_TYPE_020 | CPU_TYPE_EC030 | CPU_TYPE_030 | CPU_TYPE_040 | CPU_TYPE_EC040))
+#define CPU_TYPE_IS_010_PLUS(A)    (((A) & (CPU_TYPE_010 | CPU_TYPE_EC020 | CPU_TYPE_020 | CPU_TYPE_EC030 | CPU_TYPE_030 | CPU_TYPE_040 | CPU_TYPE_EC040 | CPU_TYPE_LC040)) || CPU_TYPE_IS_060(A))
 #define CPU_TYPE_IS_010_LESS(A)    ((A) & (CPU_TYPE_000 | CPU_TYPE_008 | CPU_TYPE_010))
 #else
 	#define CPU_TYPE_IS_010(A)         0
@@ -452,7 +483,7 @@ typedef uint32 uint64;
 	#define CPU_TYPE_IS_020_VARIANT(A) 0
 #endif
 
-#if M68K_EMULATE_040 || M68K_EMULATE_020 || M68K_EMULATE_EC020 || M68K_EMULATE_010
+#if M68K_EMULATE_060 || M68K_EMULATE_040 || M68K_EMULATE_020 || M68K_EMULATE_EC020 || M68K_EMULATE_010
 	#define CPU_TYPE_IS_000(A)         ((A) == CPU_TYPE_000)
 #else
 	#define CPU_TYPE_IS_000(A)         1
@@ -502,7 +533,9 @@ typedef uint32 uint64;
 	#if M68K_INSTRUCTION_HOOK == OPT_SPECIFY_HANDLER
 		#define m68ki_instr_hook(pc) M68K_INSTRUCTION_CALLBACK(pc)
 	#else
-		#define m68ki_instr_hook(pc) CALLBACK_INSTR_HOOK(pc)
+		/* Hook pointer may be NULL (no hook); test before the indirect call
+		 * so the common untraced path costs one predictable branch. */
+		#define m68ki_instr_hook(pc) do { if(CALLBACK_INSTR_HOOK) CALLBACK_INSTR_HOOK(pc); } while(0)
 	#endif
 #else
 	#define m68ki_instr_hook(pc)
@@ -538,10 +571,33 @@ typedef uint32 uint64;
 
 
 /* Enable or disable trace emulation */
+#if M68K_EMULATE_060 || (defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK)
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+#define M68KI_TRACE_030 (CPU_TYPE==CPU_TYPE_030)
+#else
+#define M68KI_TRACE_030 0
+#endif
+#define m68ki_trace_t1() (m68ki_tracing = M68KI_TRACE_030 ? (FLAG_T1|FLAG_T0) : CPU_TYPE_IS_060(CPU_TYPE) ? FLAG_T1 : 0)
+#define m68ki_clear_trace() (m68ki_tracing = 0)
+#define m68ki_exception_if_trace() do { if((CPU_TYPE_IS_060(CPU_TYPE) || M68KI_TRACE_030) && (m68ki_tracing&0x8000u)) m68ki_exception_trace(); } while(0)
+#else
 #define m68ki_trace_t1()
-#define m68ki_trace_t0()
 #define m68ki_clear_trace()
 #define m68ki_exception_if_trace()
+#endif
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+/* Several legacy opcode handlers call trace_t0 even without changing flow.
+ * Restrict it to branch/return and whole-SR operations; conditional branch
+ * handlers call here only when the branch is actually taken. */
+#define m68ki_trace_t0() do { uint op_=REG_IR; if(CPU_TYPE==CPU_TYPE_030 && (m68ki_tracing&0x4000u) && \
+    (((op_&0xf000u)==0x6000u) || ((op_&0xf0f8u)==0x50c8u) || \
+     ((op_&0xffc0u)==0x4e80u) || ((op_&0xffc0u)==0x4ec0u) || ((op_&0xffc0u)==0x46c0u) || \
+     op_==0x007cu || op_==0x027cu || op_==0x0a7cu || \
+     op_==0x4e72u || op_==0x4e73u || op_==0x4e74u || op_==0x4e75u || op_==0x4e77u)) \
+        m68ki_tracing|=0x8000u; } while(0)
+#else
+#define m68ki_trace_t0()
+#endif
 
 /* Address error */
 #if M68K_EMULATE_ADDRESS_ERROR
@@ -867,6 +923,22 @@ typedef struct
 	uint fpiar;        /* FPU Instruction Address Register (m68040) */
 	uint fpsr;         /* FPU Status Register (m68040) */
 	uint fpcr;         /* FPU Control Register (m68040) */
+#if M68K_EMULATE_060
+    m68k060_atc atc060; /* CPU-owned; copied by get/set_context, cleared at reset */
+    /* Optional experimental physical table bus. Unset in product profiles
+     * until CPU memory translation and restart have passed P4 acceptance. */
+    m68k060_mmu_bus mmu060_bus;
+    unsigned mmu060_frame_active;
+    unsigned mmu060_access_enabled,mmu060_sr_save;
+#endif
+#if M68K_EMULATE_060_FPU
+    uint fpu060_present;
+    m68k_fpu060_bus_diagnostic fpu060_bus_log,fpu060_bus_diagnostic;
+    uint fpu060_bus_tracking,fpu060_bus_pending_kind,fpu060_bus_opcode_ready;
+    uint fpu060_bus_logical,fpu060_bus_width,fpu060_bus_fc;
+    void (*fpu060_bus_halt_callback)(const m68k_fpu060_bus_diagnostic*);
+    uint64_t fpu060_state[256]; /* private FPU continuation, copied by context API */
+#endif
 	uint t1_flag;      /* Trace 1 */
 	uint t0_flag;      /* Trace 0 */
 	uint s_flag;       /* Supervisor */
@@ -905,11 +977,52 @@ typedef struct
 	uint virq_state;
 	uint nmi_pending;
 
-	/* PMMU registers */
+	/* PMMU registers (68030 / 68851 style via PMOVE) */
 	uint mmu_crp_aptr, mmu_crp_limit;
 	uint mmu_srp_aptr, mmu_srp_limit;
 	uint mmu_tc;
 	uint16 mmu_sr;
+	uint mmu030_tt0, mmu030_tt1;
+	uint8 mmu030_access_size, mmu030_fault_size, mmu030_fault_frame, mmu030_fault_reason;
+	uint16 mmu030_sr_save;
+	uint8 mmu030_fetch_active, mmu030_fault_fetch;
+	uint8 mmu030_lrmw_active, mmu030_fault_lrmw;
+	uint32 mmu030_interrupt_token; /* transient until the exception frame exists */
+	uint32 mmu030_write_value, mmu030_fault_write_value, mmu030_manual_pc, mmu030_manual_address, mmu030_manual_value, mmu030_manual_meta;
+	uint32 mmu030_manual_fetch_pc, mmu030_manual_fetch_address, mmu030_manual_fetch_value, mmu030_manual_fetch_valid;
+	/* Experimental split-transfer continuation. Full instruction replay is
+	 * still required for accesses preceding the split transfer. */
+	uint32 mmu030_split_address, mmu030_split_value, mmu030_split_meta;
+	uint32 mmu030_resume_pc, mmu030_resume_address, mmu030_resume_value, mmu030_resume_meta;
+	uint32 mmu030_read_count, mmu030_read_address, mmu030_read_value, mmu030_read_meta;
+	uint32 mmu030_replay_address, mmu030_replay_value, mmu030_replay_meta;
+	uint32 mmu030_read2_address, mmu030_read2_value, mmu030_read2_meta;
+	uint32 mmu030_replay2_address, mmu030_replay2_value, mmu030_replay2_meta;
+	uint32 mmu030_read_run_base, mmu030_read_run_meta, mmu030_read_run_count;
+	uint32 mmu030_read_run_values[16];
+	uint32 mmu030_replay_run_base, mmu030_replay_run_meta, mmu030_replay_run_count, mmu030_replay_run_index;
+	uint32 mmu030_replay_run_values[16];
+	/* Overflow of the eight values fitting in a format B frame. Entries remain
+	 * reserved until that frame returns; never overwrite a live frame's data. */
+	uint32 mmu030_restart_pool[64][138], mmu030_restart_generation, mmu030_suspended[64];
+	uint32 mmu030_deferred_trace[64][3]; /* valid, frame SP, trap instruction PC */
+	uint32 mmu030_journal_count, mmu030_journal[32][3];
+	uint32 mmu030_replay_journal_count, mmu030_replay_journal_index, mmu030_replay_journal[32][3];
+
+	/* 68040 MMU / TT (MOVEC) — aligned with MAME m68kmusashi.
+	 * TC bit15 enables translation; URP/SRP/ITTx/DTTx feed the 040 walker. */
+	uint mmu_urp_aptr;
+	uint mmu_srp040_aptr;
+	uint mmu_itt0;
+	uint mmu_itt1;
+	uint mmu_dtt0;
+	uint mmu_dtt1;
+	uint mmu_sr_040;	/* 68040 MMUSR (MOVEC / PTEST) */
+	uint16 mmu_tmp_fc;	/* FC for current translate */
+	uint8 mmu_tmp_rw;	/* 1=read, 0=write */
+	uint16 mmu_tmp_sr;	/* scratch status during 040 walk */
+    uint exception_instruction_pending; /* 060: 1=entry, 2=executing first handler instruction */
+	uint pcr, buscr;   /* Experimental 68060; initial profile has FPU/MMU disabled. */
 
 	const uint8* cyc_instruction;
 	const uint8* cyc_exception;
@@ -957,19 +1070,340 @@ static inline void m68ki_check_interrupts(void);            /* ASG: check for in
 /* ---------------------------- Read Immediate ---------------------------- */
 
 extern uint pmmu_translate_addr(uint addr_in);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+extern int (*m68ki_030_board_check)(uint32,unsigned,unsigned,unsigned);
+extern unsigned m68ki_030_data_active, m68ki_030_data_fc, m68ki_030_data_size;
+extern uint32 m68ki_030_data_logical;
+static inline void m68ki_030_data_begin(uint32 logical,unsigned fc,unsigned size)
+{
+    if(CPU_TYPE==CPU_TYPE_030) {
+        m68ki_030_data_logical=logical; m68ki_030_data_fc=fc;
+        m68ki_030_data_size=size; m68ki_030_data_active=1;
+    }
+}
+static inline void m68ki_030_data_end(void) { m68ki_030_data_active=0; }
+static inline void m68ki_030_journal_note(uint32 address,uint32 value,uint32 meta)
+{
+    unsigned n=m68ki_cpu.mmu030_journal_count++;
+    if(n<32) {
+        m68ki_cpu.mmu030_journal[n][0]=address;
+        m68ki_cpu.mmu030_journal[n][1]=value;
+        m68ki_cpu.mmu030_journal[n][2]=meta;
+    }
+}
+static inline void m68ki_030_note_read(uint32 address,unsigned fc,unsigned size,uint32 value)
+{
+    if(CPU_TYPE!=CPU_TYPE_030 || m68ki_cpu.mmu030_fetch_active) return;
+    m68ki_030_journal_note(address,value,(fc<<8)|size);
+    unsigned n=m68ki_cpu.mmu030_read_count++;
+    if(n==0) {
+        m68ki_cpu.mmu030_read_run_base=address;
+        m68ki_cpu.mmu030_read_run_meta=(fc<<8)|size;
+        m68ki_cpu.mmu030_read_run_count=1;
+        m68ki_cpu.mmu030_read_run_values[0]=value;
+    } else if(m68ki_cpu.mmu030_read_run_count==n && n<16 &&
+              m68ki_cpu.mmu030_read_run_meta==((fc<<8)|size) &&
+              address==m68ki_cpu.mmu030_read_run_base+n*size) {
+        m68ki_cpu.mmu030_read_run_values[n]=value;
+        m68ki_cpu.mmu030_read_run_count=n+1;
+    } else m68ki_cpu.mmu030_read_run_count=0;
+    if(n == 0) {
+        m68ki_cpu.mmu030_read_address=address; m68ki_cpu.mmu030_read_value=value;
+        m68ki_cpu.mmu030_read_meta=(fc<<8)|size;
+    } else if(n==1) {
+        m68ki_cpu.mmu030_read2_address=address; m68ki_cpu.mmu030_read2_value=value;
+        m68ki_cpu.mmu030_read2_meta=(fc<<8)|size;
+    }
+}
+static inline void m68ki_030_replay_advance(void)
+{
+    m68ki_cpu.mmu030_replay_address=m68ki_cpu.mmu030_replay2_address;
+    m68ki_cpu.mmu030_replay_value=m68ki_cpu.mmu030_replay2_value;
+    m68ki_cpu.mmu030_replay_meta=m68ki_cpu.mmu030_replay2_meta;
+    m68ki_cpu.mmu030_replay2_meta=0;
+}
+static inline int m68ki_030_replay_meta_valid(uint32 meta)
+{
+    uint32 t=meta&0xffffu, flags=meta&0x00ff0000u, count=meta>>24;
+    if ((t & ~0x7ffu) || ((t & 0xffu)!=1 && (t & 0xffu)!=2 && (t & 0xffu)!=4)) return 0;
+    if (!flags) return count==0; /* a single read */
+    return (flags==0x10000u || flags==0x30000u || flags==0x70000u) && count>=1 && count<=32;
+}
+extern jmp_buf m68ki_bus_error_jmp_buf;
+static inline void m68ki_030_replay_mismatch(void)
+{
+    /* Repeating an earlier device access is unsafe if a handler changed the
+     * replay path or the private restart state is damaged. */
+    CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0);
+    longjmp(m68ki_bus_error_jmp_buf,1);
+}
+static inline int m68ki_030_replay_read(uint32 address,unsigned fc,unsigned size,uint32 *value)
+{
+    if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_replay_journal_count &&
+       m68ki_cpu.mmu030_resume_pc==REG_PPC && !m68ki_cpu.mmu030_fetch_active) {
+        unsigned idx=m68ki_cpu.mmu030_replay_journal_index;
+        if(idx<m68ki_cpu.mmu030_replay_journal_count && m68ki_cpu.mmu030_replay_journal[idx][0]==address &&
+           m68ki_cpu.mmu030_replay_journal[idx][2]==((fc<<8)|size)) {
+            *value=m68ki_cpu.mmu030_replay_journal[idx][1];
+            if(++m68ki_cpu.mmu030_replay_journal_index==m68ki_cpu.mmu030_replay_journal_count)
+                m68ki_cpu.mmu030_replay_journal_count=0;
+            m68ki_030_note_read(address,fc,size,*value); return 1;
+        }
+        m68ki_030_replay_mismatch();
+    }
+    if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_replay_run_count &&
+       m68ki_cpu.mmu030_resume_pc==REG_PPC && !m68ki_cpu.mmu030_fetch_active) {
+        unsigned idx=m68ki_cpu.mmu030_replay_run_index;
+        if(m68ki_cpu.mmu030_replay_run_meta==((fc<<8)|size) && idx<m68ki_cpu.mmu030_replay_run_count &&
+           address==m68ki_cpu.mmu030_replay_run_base+idx*size) {
+            *value=m68ki_cpu.mmu030_replay_run_values[idx];
+            if(++m68ki_cpu.mmu030_replay_run_index==m68ki_cpu.mmu030_replay_run_count)
+                m68ki_cpu.mmu030_replay_run_count=0;
+            m68ki_030_note_read(address,fc,size,*value);
+            return 1;
+        }
+        m68ki_030_replay_mismatch();
+    }
+    if(CPU_TYPE!=CPU_TYPE_030 || !m68ki_cpu.mmu030_replay_meta ||
+       m68ki_cpu.mmu030_resume_pc!=REG_PPC || m68ki_cpu.mmu030_fetch_active) return 0;
+    if(m68ki_cpu.mmu030_replay_address!=address || m68ki_cpu.mmu030_replay_meta!=((fc<<8)|size)) {
+        m68ki_030_replay_mismatch();
+    }
+    *value=m68ki_cpu.mmu030_replay_value; m68ki_030_replay_advance();
+    m68ki_030_note_read(address,fc,size,*value);
+    return 1;
+}
+static inline void m68ki_030_note_write(uint32 address,unsigned fc,unsigned size,uint32 value)
+{
+    unsigned n;
+    uint32 *prior_address, *prior_meta, base=0x10000u|(fc<<8)|size;
+    if(CPU_TYPE!=CPU_TYPE_030) return;
+    m68ki_030_journal_note(address,value,base);
+    m68ki_cpu.mmu030_read_run_count=0;
+    n=m68ki_cpu.mmu030_read_count;
+    if(n && n<=2) {
+        prior_address=n==1 ? &m68ki_cpu.mmu030_read_address : &m68ki_cpu.mmu030_read2_address;
+        prior_meta=n==1 ? &m68ki_cpu.mmu030_read_meta : &m68ki_cpu.mmu030_read2_meta;
+        if((*prior_meta&0x00f9ffffu)==base && (*prior_meta>>24)<32) {
+            unsigned count=*prior_meta>>24;
+            int descending=!!(*prior_meta&0x00040000u);
+            if(count==1 && address==*prior_address-size) descending=1;
+            if(address==(descending ? *prior_address-count*size : *prior_address+count*size)) {
+                *prior_meta=(*prior_meta+0x01000000u)|0x00020000u|(descending ? 0x00040000u : 0);
+                return;
+            }
+        }
+    }
+    m68ki_cpu.mmu030_read_count=n+1;
+    if(n == 0) {
+        m68ki_cpu.mmu030_read_address=address; m68ki_cpu.mmu030_read_value=value;
+        m68ki_cpu.mmu030_read_meta=0x01000000u|base;
+    } else if(n==1) {
+        m68ki_cpu.mmu030_read2_address=address; m68ki_cpu.mmu030_read2_value=value;
+        m68ki_cpu.mmu030_read2_meta=0x01000000u|base;
+    }
+}
+static inline int m68ki_030_replay_write(uint32 address,unsigned fc,unsigned size,uint32 value)
+{
+    if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_replay_journal_count &&
+       m68ki_cpu.mmu030_resume_pc==REG_PPC) {
+        unsigned idx=m68ki_cpu.mmu030_replay_journal_index;
+        if(idx<m68ki_cpu.mmu030_replay_journal_count && m68ki_cpu.mmu030_replay_journal[idx][0]==address &&
+           m68ki_cpu.mmu030_replay_journal[idx][1]==value &&
+           m68ki_cpu.mmu030_replay_journal[idx][2]==(0x10000u|(fc<<8)|size)) {
+            if(++m68ki_cpu.mmu030_replay_journal_index==m68ki_cpu.mmu030_replay_journal_count)
+                m68ki_cpu.mmu030_replay_journal_count=0;
+            m68ki_030_note_write(address,fc,size,value); return 1;
+        }
+        m68ki_030_replay_mismatch();
+    }
+    if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_replay_run_count &&
+       m68ki_cpu.mmu030_resume_pc==REG_PPC)
+        m68ki_030_replay_mismatch();
+    if(CPU_TYPE!=CPU_TYPE_030 || !m68ki_cpu.mmu030_replay_meta ||
+       m68ki_cpu.mmu030_resume_pc!=REG_PPC) return 0;
+    if(m68ki_cpu.mmu030_replay_address!=address ||
+       (m68ki_cpu.mmu030_replay_meta&0x00f9ffffu)!=(0x10000u|(fc<<8)|size) ||
+       (!(m68ki_cpu.mmu030_replay_meta&0x20000u) && m68ki_cpu.mmu030_replay_value!=value)) {
+        m68ki_030_replay_mismatch();
+    }
+    if((m68ki_cpu.mmu030_replay_meta>>24)>1) {
+        if(m68ki_cpu.mmu030_replay_meta&0x00040000u) m68ki_cpu.mmu030_replay_address-=size;
+        else m68ki_cpu.mmu030_replay_address+=size;
+        m68ki_cpu.mmu030_replay_meta-=0x01000000u;
+    } else m68ki_030_replay_advance();
+    m68ki_030_note_write(address,fc,size,value);
+    return 1;
+}
+static inline int m68ki_030_manual_read(uint32 address,unsigned fc,unsigned size,uint32 *value)
+{
+    if(CPU_TYPE!=CPU_TYPE_030 || m68ki_cpu.mmu030_fetch_active || m68ki_cpu.mmu030_manual_pc!=REG_PPC ||
+       m68ki_cpu.mmu030_manual_address!=address || m68ki_cpu.mmu030_manual_meta!=((fc<<8)|size)) return 0;
+    *value=m68ki_cpu.mmu030_manual_value;
+    if(size==1) *value&=0xffu; else if(size==2) *value&=0xffffu;
+    m68ki_cpu.mmu030_manual_meta=0;
+    m68ki_030_note_read(address,fc,size,*value);
+    return 1;
+}
+static inline int m68ki_030_manual_write(uint32 address,unsigned fc,unsigned size,uint32 value)
+{
+    if(CPU_TYPE!=CPU_TYPE_030 || m68ki_cpu.mmu030_manual_pc!=REG_PPC ||
+       m68ki_cpu.mmu030_manual_address!=address || m68ki_cpu.mmu030_manual_meta!=(0x10000u|(fc<<8)|size)) return 0;
+    m68ki_cpu.mmu030_manual_meta=0;
+    m68ki_030_note_write(address,fc,size,value);
+    return 1;
+}
+void m68ki_030_board_fault(uint32 logical,unsigned fc,unsigned size,unsigned write);
+static inline void m68ki_030_check_board(uint32 physical,uint32 logical,unsigned fc,unsigned size,unsigned write)
+{
+	if (CPU_TYPE==CPU_TYPE_030 && m68ki_030_board_check &&
+	    !m68ki_030_board_check(physical,fc,size,write))
+		m68ki_030_board_fault(logical,fc,size,write);
+}
+static inline int m68ki_030_crosses_page(uint address, unsigned size)
+{
+	unsigned ps=(m68ki_cpu.mmu_tc >> 20) & 15;
+	uint32 mask;
+	if (CPU_TYPE != CPU_TYPE_030 || size < 2)
+		return 0;
+	/* The handler may have changed TC or the page size before RTE. */
+	if (m68ki_cpu.mmu030_resume_meta && m68ki_cpu.mmu030_resume_pc==REG_PPC &&
+	    m68ki_cpu.mmu030_resume_address==address &&
+	    ((m68ki_cpu.mmu030_resume_meta>>8)&0xffu)==size) return 1;
+	/* The 68030 allows odd-aligned word/long data accesses; the legacy host
+	 * word callbacks reject them, so split these into physical bus bytes. */
+	if (address & 1u) return 1;
+	if (!PMMU_ENABLED || ps < 8) return 0;
+	mask=(1u << ps)-1u;
+	return (address & mask) > mask-(size-1u);
+}
+static inline uint m68ki_030_cross_read(uint address, uint fc, unsigned size)
+{
+	unsigned i=0; uint value=0;
+	uint32 meta=(size<<8)|(fc<<16);
+	if(m68ki_cpu.mmu030_resume_meta && m68ki_cpu.mmu030_resume_pc==REG_PPC &&
+	   m68ki_cpu.mmu030_resume_address==address &&
+	   (m68ki_cpu.mmu030_resume_meta & ~0xffu)==meta) {
+		i=m68ki_cpu.mmu030_resume_meta&0xffu;
+		value=m68ki_cpu.mmu030_resume_value;
+		m68ki_cpu.mmu030_resume_meta=0;
+	}
+	if(m68ki_cpu.mmu030_manual_pc==REG_PPC && m68ki_cpu.mmu030_manual_address==address+i &&
+	   m68ki_cpu.mmu030_manual_meta==((fc<<8)|(size-i))) {
+		unsigned remaining=size-i;
+		uint32 mask=remaining==4 ? 0xffffffffu : (1u<<(8*remaining))-1u;
+		value=remaining==4 ? m68ki_cpu.mmu030_manual_value : (value<<(8*remaining))|(m68ki_cpu.mmu030_manual_value&mask);
+		m68ki_cpu.mmu030_manual_meta=0; m68ki_cpu.mmu030_split_meta=0;
+		return value;
+	}
+	m68ki_cpu.mmu030_split_address=address;
+	m68ki_cpu.mmu030_split_value=value;
+	m68ki_cpu.mmu030_split_meta=meta|i;
+	while(i<size) {
+		unsigned beat=((address+i)&1u) || size-i==1 ? 1u : 2u;
+		uint physical;
+		m68ki_cpu.mmu_tmp_fc=(uint16)fc; m68ki_cpu.mmu_tmp_rw=1;
+		m68ki_cpu.mmu030_access_size=(uint8)(size-i);
+		physical=PMMU_ENABLED ? pmmu_translate_addr(address+i) : address+i;
+		m68ki_030_check_board(physical,address+i,fc,beat,0);
+		m68ki_030_data_begin(address+i,fc,size-i);
+		if (beat==1) value=(value<<8)|m68k_read_memory_8(ADDRESS_68K(physical));
+		else value=(value<<16)|m68k_read_memory_16(ADDRESS_68K(physical));
+		m68ki_030_data_end();
+		i+=beat;
+		m68ki_cpu.mmu030_split_value=value;
+		m68ki_cpu.mmu030_split_meta=meta|i;
+	}
+	m68ki_cpu.mmu030_split_meta=0;
+	return value;
+}
+static inline void m68ki_030_cross_write(uint address, uint fc, unsigned size, uint value)
+{
+	unsigned i=0;
+	uint32 meta=0x01000000u|(size<<8)|(fc<<16);
+	if(m68ki_cpu.mmu030_resume_meta && m68ki_cpu.mmu030_resume_pc==REG_PPC &&
+	   m68ki_cpu.mmu030_resume_address==address && m68ki_cpu.mmu030_resume_value==value &&
+	   (m68ki_cpu.mmu030_resume_meta & ~0xffu)==meta) {
+		i=m68ki_cpu.mmu030_resume_meta&0xffu;
+		m68ki_cpu.mmu030_resume_meta=0;
+	}
+	if(m68ki_cpu.mmu030_manual_pc==REG_PPC && m68ki_cpu.mmu030_manual_address==address+i &&
+	   m68ki_cpu.mmu030_manual_meta==(0x10000u|(fc<<8)|(size-i))) {
+		m68ki_cpu.mmu030_manual_meta=0; m68ki_cpu.mmu030_split_meta=0; return;
+	}
+	m68ki_cpu.mmu030_split_address=address;
+	m68ki_cpu.mmu030_split_value=value;
+	m68ki_cpu.mmu030_split_meta=meta|i;
+	while(i<size) {
+		unsigned beat=((address+i)&1u) || size-i==1 ? 1u : 2u;
+		uint physical;
+		m68ki_cpu.mmu_tmp_fc=(uint16)fc; m68ki_cpu.mmu_tmp_rw=0;
+		m68ki_cpu.mmu030_access_size=(uint8)(size-i);
+		m68ki_cpu.mmu030_write_value=(size-i)==4 ? value : value&((1u<<(8*(size-i)))-1u);
+		physical=PMMU_ENABLED ? pmmu_translate_addr(address+i) : address+i;
+		m68ki_030_check_board(physical,address+i,fc,beat,1);
+		m68ki_030_data_begin(address+i,fc,size-i);
+		if (beat==1) m68k_write_memory_8(ADDRESS_68K(physical),value >> (8*(size-i-1)));
+		else m68k_write_memory_16(ADDRESS_68K(physical),value >> (8*(size-i-2)));
+		m68ki_030_data_end();
+		i+=beat;
+		m68ki_cpu.mmu030_split_meta=meta|i;
+	}
+	m68ki_cpu.mmu030_split_meta=0;
+}
+#endif
+#if M68K_EMULATE_060
+#define M68KI_060_MMU_ACTIVE (CPU_TYPE_IS_060(CPU_TYPE) && m68ki_cpu.mmu060_access_enabled && m68ki_cpu.mmu060_bus.read32 && m68ki_cpu.mmu060_bus.write32 && m68ki_cpu.mmu060_bus.read_data && m68ki_cpu.mmu060_bus.write_data)
+uint m68ki_060_mmu_read(uint address,uint fc,unsigned size,unsigned fetch);
+void m68ki_060_mmu_write(uint address,uint fc,unsigned size,uint value);
+uint m68ki_060_mmu_read_locked(uint address,uint fc,unsigned size);
+void m68ki_060_mmu_write_locked(uint address,uint fc,unsigned size,uint value);
+uint m68ki_060_mmu_read_rmw(uint address,uint fc,unsigned size);
+uint m68ki_060_mmu_read_moves(uint address,uint fc,unsigned size);
+void m68ki_060_mmu_write_moves(uint address,uint fc,unsigned size,uint value);
+void m68ki_060_mmu_move16(uint address,uint *words,unsigned write);
+void m68ki_060_mmu_use_host_bus(unsigned enabled);
+void m68ki_060_mmu_write_rmw(uint address,uint fc,unsigned size,uint value);
+void m68ki_060_mmu_access_fault(uint address,uint fslw);
+#if M68K_EMULATE_060_FPU
+int m68ki_060_fp_trap_fault(uint address,uint fslw,unsigned vector);
+#endif
+#endif
 
 /* Handles all immediate reads, does address error check, function code setting,
  * and prefetching if they are enabled in m68kconf.h
  */
+#if M68K_EMULATE_060_FPU
+static inline void m68ki_060_fp_logical_access(uint a,unsigned width,unsigned fc) {
+    if(m68ki_cpu.fpu060_bus_tracking) {
+        m68ki_cpu.fpu060_bus_logical=a;m68ki_cpu.fpu060_bus_width=width;m68ki_cpu.fpu060_bus_fc=fc;
+    }
+}
+#else
+#define m68ki_060_fp_logical_access(a,w,fc) ((void)0)
+#endif
 static inline uint m68ki_read_imm_16(void)
 {
+    m68ki_060_fp_logical_access(REG_PC,2,FLAG_S|FUNCTION_CODE_USER_PROGRAM);
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) {
+        uint address=REG_PC; REG_PC+=2;
+        return m68ki_060_mmu_read(address,FLAG_S|FUNCTION_CODE_USER_PROGRAM,2,1);
+    }
+#endif
 
 #if M68K_SEPARATE_READS
 #if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 1;
+		address = pmmu_translate_addr(address);
+	}
 #endif
 #endif
 
@@ -989,7 +1423,22 @@ static inline uint m68ki_read_imm_16(void)
 }
 #else
 	REG_PC += 2;
-	return m68k_read_immediate_16(ADDRESS_68K(REG_PC-2));
+	{
+		uint value;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_manual_fetch_valid &&
+		   m68ki_cpu.mmu030_manual_fetch_pc==REG_PPC && m68ki_cpu.mmu030_manual_fetch_address==REG_PC-2) {
+			m68ki_cpu.mmu030_manual_fetch_valid=0;
+			return m68ki_cpu.mmu030_manual_fetch_value & 0xffffu;
+		}
+		if(CPU_TYPE==CPU_TYPE_030) m68ki_cpu.mmu030_fetch_active=1;
+#endif
+		value=m68k_read_immediate_16(ADDRESS_68K(REG_PC-2));
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		m68ki_cpu.mmu030_fetch_active=0;
+#endif
+		return value;
+	}
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1001,10 +1450,26 @@ static inline uint m68ki_read_imm_8(void)
 
 static inline uint m68ki_read_imm_32(void)
 {
+    m68ki_060_fp_logical_access(REG_PC,4,FLAG_S|FUNCTION_CODE_USER_PROGRAM);
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) {
+        uint address=REG_PC;
+        m68ki_set_fc(FLAG_S|FUNCTION_CODE_USER_PROGRAM);
+        m68ki_check_address_error(address,MODE_READ,FLAG_S|FUNCTION_CODE_USER_PROGRAM);
+        REG_PC+=4;
+        return m68ki_060_mmu_read(address,FLAG_S|FUNCTION_CODE_USER_PROGRAM,4,1);
+    }
+#endif
 #if M68K_SEPARATE_READS
 #if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 1;
+		address = pmmu_translate_addr(address);
+	}
 #endif
 #endif
 
@@ -1034,7 +1499,35 @@ static inline uint m68ki_read_imm_32(void)
 	m68ki_set_fc(FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error(REG_PC, MODE_READ, FLAG_S | FUNCTION_CODE_USER_PROGRAM); /* auto-disable (see m68kcpu.h) */
 	REG_PC += 4;
-	return m68k_read_immediate_32(ADDRESS_68K(REG_PC-4));
+	{
+		uint value;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_manual_fetch_valid &&
+		   m68ki_cpu.mmu030_manual_fetch_pc==REG_PPC &&
+		   (m68ki_cpu.mmu030_manual_fetch_address==REG_PC-4 || m68ki_cpu.mmu030_manual_fetch_address==REG_PC-2)) {
+			uint32 address=REG_PC-4, high, low;
+			uint32 fc=FLAG_S|FUNCTION_CODE_USER_PROGRAM;
+			m68ki_cpu.mmu030_fetch_active=1;
+			if(m68ki_cpu.mmu030_manual_fetch_address==address) {
+				high=m68ki_cpu.mmu030_manual_fetch_value&0xffffu; m68ki_cpu.mmu030_manual_fetch_valid=0;
+			} else if(m68ki_cpu.mmu030_resume_pc==REG_PPC && m68ki_cpu.mmu030_resume_address==address &&
+			          m68ki_cpu.mmu030_resume_meta==((fc<<16)|(4u<<8)|2u)) {
+				high=m68ki_cpu.mmu030_resume_value&0xffffu; m68ki_cpu.mmu030_resume_meta=0;
+			} else high=m68ki_read_program_16(ADDRESS_68K(address));
+			if(m68ki_cpu.mmu030_manual_fetch_valid && m68ki_cpu.mmu030_manual_fetch_address==address+2) {
+				low=m68ki_cpu.mmu030_manual_fetch_value&0xffffu; m68ki_cpu.mmu030_manual_fetch_valid=0;
+			} else low=m68ki_read_program_16(ADDRESS_68K(address+2));
+			m68ki_cpu.mmu030_fetch_active=0;
+			return (high<<16)|low;
+		}
+		if(CPU_TYPE==CPU_TYPE_030) m68ki_cpu.mmu030_fetch_active=1;
+#endif
+		value=m68k_read_immediate_32(ADDRESS_68K(REG_PC-4));
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		m68ki_cpu.mmu030_fetch_active=0;
+#endif
+		return value;
+	}
 #endif /* M68K_EMULATE_PREFETCH */
 }
 
@@ -1046,82 +1539,214 @@ static inline uint m68ki_read_imm_32(void)
  * These functions will also check for address error and set the function
  * code if they are enabled in m68kconf.h.
  */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+#define M68KI_030_ACCESS_SIZE(n) (m68ki_cpu.mmu030_access_size=(n))
+#define M68KI_030_LOGICAL uint32 mmu030_logical=address
+#define M68KI_030_CHECK(fc,n,wr) do { m68ki_030_check_board(ADDRESS_68K(address),mmu030_logical,fc,n,wr); m68ki_030_data_begin(mmu030_logical,fc,n); } while(0)
+#define M68KI_030_END() m68ki_030_data_end()
+#define M68KI_030_REPLAY(fc,n) do { uint32 replay_value; if(m68ki_030_replay_read(address,fc,n,&replay_value) || m68ki_030_manual_read(address,fc,n,&replay_value)) return replay_value; } while(0)
+#define M68KI_030_NOTE(fc,n,v) m68ki_030_note_read(mmu030_logical,fc,n,v)
+#define M68KI_030_REPLAY_WRITE(fc,n,v) do { if(m68ki_030_replay_write(address,fc,n,v) || m68ki_030_manual_write(address,fc,n,v)) return; } while(0)
+#define M68KI_030_NOTE_WRITE(fc,n,v) m68ki_030_note_write(mmu030_logical,fc,n,v)
+#define M68KI_030_WRITE_VALUE(v) (m68ki_cpu.mmu030_write_value=(v))
+#else
+#define M68KI_030_ACCESS_SIZE(n) ((void)0)
+#define M68KI_030_LOGICAL ((void)0)
+#define M68KI_030_CHECK(fc,n,wr) ((void)0)
+#define M68KI_030_END() ((void)0)
+#define M68KI_030_REPLAY(fc,n) ((void)0)
+#define M68KI_030_NOTE(fc,n,v) ((void)0)
+#define M68KI_030_REPLAY_WRITE(fc,n,v) ((void)0)
+#define M68KI_030_NOTE_WRITE(fc,n,v) ((void)0)
+#define M68KI_030_WRITE_VALUE(v) ((void)0)
+#endif
 static inline uint m68ki_read_8_fc(uint address, uint fc)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_ACCESS_SIZE(1);
+	M68KI_030_REPLAY(fc,1);
+    m68ki_060_fp_logical_access(address,1,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { return m68ki_060_mmu_read(address,fc,1,0); }
 #endif
 
-	return m68k_read_memory_8(ADDRESS_68K(address));
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 1;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,1,0);
+	{ uint value=m68k_read_memory_8(ADDRESS_68K(address)); M68KI_030_END(); M68KI_030_NOTE(fc,1,value); return value; }
 }
 static inline uint m68ki_read_16_fc(uint address, uint fc)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_ACCESS_SIZE(2);
+	M68KI_030_REPLAY(fc,2);
+    m68ki_060_fp_logical_access(address,2,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
-
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_crosses_page(address,2)) { uint v=m68ki_030_cross_read(address,fc,2); M68KI_030_NOTE(fc,2,v); return v; }
 #endif
 
-	return m68k_read_memory_16(ADDRESS_68K(address));
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { return m68ki_060_mmu_read(address,fc,2,0); }
+#endif
+
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 1;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,2,0);
+	{ uint value=m68k_read_memory_16(ADDRESS_68K(address)); M68KI_030_END(); M68KI_030_NOTE(fc,2,value); return value; }
 }
 static inline uint m68ki_read_32_fc(uint address, uint fc)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_ACCESS_SIZE(4);
+	M68KI_030_REPLAY(fc,4);
+    m68ki_060_fp_logical_access(address,4,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_READ, fc); /* auto-disable (see m68kcpu.h) */
-
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_crosses_page(address,4)) { uint v=m68ki_030_cross_read(address,fc,4); M68KI_030_NOTE(fc,4,v); return v; }
 #endif
 
-	return m68k_read_memory_32(ADDRESS_68K(address));
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { return m68ki_060_mmu_read(address,fc,4,0); }
+#endif
+
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 1;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,4,0);
+	{ uint value=m68k_read_memory_32(ADDRESS_68K(address)); M68KI_030_END(); M68KI_030_NOTE(fc,4,value); return value; }
 }
 
 static inline void m68ki_write_8_fc(uint address, uint fc, uint value)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_WRITE_VALUE(value&0xffu);
+	M68KI_030_ACCESS_SIZE(1);
+	M68KI_030_REPLAY_WRITE(fc,1,value);
+    m68ki_060_fp_logical_access(address,1,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write(address,fc,1,value); return; }
 #endif
 
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 0;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,1,1);
 	m68k_write_memory_8(ADDRESS_68K(address), value);
+	M68KI_030_END();
+	M68KI_030_NOTE_WRITE(fc,1,value);
 }
 static inline void m68ki_write_16_fc(uint address, uint fc, uint value)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_WRITE_VALUE(value&0xffffu);
+	M68KI_030_ACCESS_SIZE(2);
+	M68KI_030_REPLAY_WRITE(fc,2,value);
+    m68ki_060_fp_logical_access(address,2,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
-
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_crosses_page(address,2)) { m68ki_030_cross_write(address,fc,2,value); M68KI_030_NOTE_WRITE(fc,2,value); return; }
 #endif
 
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write(address,fc,2,value); return; }
+#endif
+
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 0;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,2,1);
 	m68k_write_memory_16(ADDRESS_68K(address), value);
+	M68KI_030_END();
+	M68KI_030_NOTE_WRITE(fc,2,value);
 }
 static inline void m68ki_write_32_fc(uint address, uint fc, uint value)
 {
+	M68KI_030_LOGICAL;
+	M68KI_030_WRITE_VALUE(value);
+	M68KI_030_ACCESS_SIZE(4);
+	M68KI_030_REPLAY_WRITE(fc,4,value);
+    m68ki_060_fp_logical_access(address,4,fc);
 	(void)fc;
 	m68ki_set_fc(fc); /* auto-disable (see m68kcpu.h) */
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
-
-#if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_crosses_page(address,4)) { m68ki_030_cross_write(address,fc,4,value); M68KI_030_NOTE_WRITE(fc,4,value); return; }
 #endif
 
+#if M68K_EMULATE_060
+    if(M68KI_060_MMU_ACTIVE) { m68ki_060_mmu_write(address,fc,4,value); return; }
+#endif
+
+#if M68K_EMULATE_PMMU
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 0;
+		address = pmmu_translate_addr(address);
+	}
+#endif
+
+	M68KI_030_CHECK(fc,4,1);
 	m68k_write_memory_32(ADDRESS_68K(address), value);
+	M68KI_030_END();
+	M68KI_030_NOTE_WRITE(fc,4,value);
 }
 
 #if M68K_SIMULATE_PD_WRITES
@@ -1132,8 +1757,14 @@ static inline void m68ki_write_32_pd_fc(uint address, uint fc, uint value)
 	m68ki_check_address_error_010_less(address, MODE_WRITE, fc); /* auto-disable (see m68kcpu.h) */
 
 #if M68K_EMULATE_PMMU
-	if (PMMU_ENABLED)
-	    address = pmmu_translate_addr(address);
+	/* 68040: always run translator so TTx transparent maps apply even when
+	 * TC.E is clear (MAME behaviour). 68030: only when PMMU enabled. */
+	if (PMMU_ENABLED || CPU_TYPE_IS_040_VARIANT(CPU_TYPE))
+	{
+		m68ki_cpu.mmu_tmp_fc = (uint16)fc;
+		m68ki_cpu.mmu_tmp_rw = 0;
+		address = pmmu_translate_addr(address);
+	}
 #endif
 
 	m68k_write_memory_32_pd(ADDRESS_68K(address), value);
@@ -1390,8 +2021,18 @@ static inline void m68ki_jump(uint new_pc)
 
 static inline void m68ki_jump_vector(uint vector)
 {
+	uint new_pc;
+
 	REG_PC = (vector<<2) + REG_VBR;
-	REG_PC = m68ki_read_data_32(REG_PC);
+	new_pc = m68ki_read_data_32(REG_PC);
+#if defined(PX68K_DUAL_CPU)
+	/* X68030 IPL vec3 @ $FF000C; retry when VBR or table read yields low-RAM garbage. */
+	if (vector == EXCEPTION_ADDRESS_ERROR &&
+	    (CPU_TYPE == CPU_TYPE_030 || CPU_TYPE == CPU_TYPE_EC030) &&
+	    new_pc < 0x00fc0000u)
+		new_pc = m68ki_read_data_32((vector << 2) + 0x00FF0000u);
+#endif
+	REG_PC = new_pc;
 	m68ki_pc_changed(REG_PC);
 }
 
@@ -1424,6 +2065,12 @@ static inline void m68ki_branch_32(uint offset)
  */
 static inline void m68ki_set_s_flag(uint value)
 {
+	if (CPU_TYPE_IS_060(CPU_TYPE)) {
+		REG_SP_BASE[FLAG_S] = REG_SP;
+		FLAG_S = value;
+		REG_SP = REG_SP_BASE[FLAG_S];
+		return;
+	}
 	/* Backup the old stack pointer */
 	REG_SP_BASE[FLAG_S | ((FLAG_S>>1) & FLAG_M)] = REG_SP;
 	/* Set the S flag */
@@ -1437,6 +2084,13 @@ static inline void m68ki_set_s_flag(uint value)
  */
 static inline void m68ki_set_sm_flag(uint value)
 {
+	if (CPU_TYPE_IS_060(CPU_TYPE)) {
+		REG_SP_BASE[FLAG_S] = REG_SP;
+		FLAG_S = value & SFLAG_SET;
+		FLAG_M = value & MFLAG_SET;
+		REG_SP = REG_SP_BASE[FLAG_S];
+		return;
+	}
 	/* Backup the old stack pointer */
 	REG_SP_BASE[FLAG_S | ((FLAG_S>>1) & FLAG_M)] = REG_SP;
 	/* Set the S and M flags */
@@ -1499,7 +2153,12 @@ static inline void m68ki_set_sr_noint_nosp(uint value)
 static inline void m68ki_set_sr(uint value)
 {
 	m68ki_set_sr_noint(value);
-	m68ki_check_interrupts();
+    /* 060 evaluates IRQ at the next instruction boundary. Servicing it here
+     * would preempt an already pending T1 trace after MOVE-to-SR/STOP/RTE. */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+    if(CPU_TYPE==CPU_TYPE_030 && (m68ki_tracing&0x8000u)) return;
+#endif
+    if(!CPU_TYPE_IS_060(CPU_TYPE)) m68ki_check_interrupts();
 }
 
 
@@ -1510,6 +2169,7 @@ static inline uint m68ki_init_exception(void)
 {
 	/* Save the old status register */
 	uint sr = m68ki_get_sr();
+    if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_cpu.exception_instruction_pending = 1;
 
 	/* Turn off trace flag, clear pending traces */
 	FLAG_T1 = FLAG_T0 = 0;
@@ -1633,6 +2293,24 @@ static inline void m68ki_stack_frame_1000(uint pc, uint sr, uint vector)
 	m68ki_push_16(sr);
 }
 
+static inline uint m68ki_aerr_special_status(void)
+{
+	unsigned rw = (m68ki_aerr_write_mode == MODE_READ) ? 1u : 0u;
+	unsigned sz = 2u; /* longword operand default (MOVE.L (An)+ etc.) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (CPU_TYPE == CPU_TYPE_030 && m68ki_cpu.mmu030_fault_frame)
+	{
+		if(m68ki_cpu.mmu030_fault_fetch) return 0x5060u | (m68ki_aerr_fc & 7u);
+		sz = m68ki_cpu.mmu030_fault_size == 1 ? 1u : m68ki_cpu.mmu030_fault_size == 2 ? 2u : m68ki_cpu.mmu030_fault_size == 3 ? 3u : 0u;
+	}
+#endif
+	return 0x0100u | (m68ki_aerr_fc & 7u) | (rw << 6) | (sz << 4)
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		| ((CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_lrmw) ? 0x0080u : 0u)
+#endif
+		;
+}
+
 /* Format A stack frame (short bus fault).
  * This is used only by 68020 for bus fault and address error
  * if the error happens at an instruction boundary.
@@ -1647,7 +2325,11 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* DATA OUTPUT BUFFER (2 words) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	m68ki_push_32(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_frame && !m68ki_cpu.mmu030_fault_fetch && m68ki_aerr_write_mode==MODE_WRITE ? m68ki_cpu.mmu030_fault_write_value : 0);
+#else
 	m68ki_push_32(0);
+#endif
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -1656,7 +2338,7 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* DATA CYCLE FAULT ADDRESS (2 words) */
-	m68ki_push_32(0);
+	m68ki_push_32(m68ki_aerr_address);
 
 	/* INSTRUCTION PIPE STAGE B */
 	m68ki_push_16(0);
@@ -1665,7 +2347,7 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* SPECIAL STATUS REGISTER */
-	m68ki_push_16(0);
+	m68ki_push_16(m68ki_aerr_special_status());
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -1687,6 +2369,7 @@ static inline void m68ki_stack_frame_1010(uint sr, uint vector, uint pc)
  */
 static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 {
+
 	/* INTERNAL REGISTERS (18 words) */
 	m68ki_push_32(0);
 	m68ki_push_32(0);
@@ -1712,14 +2395,23 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	m68ki_push_32(0);
 
 	/* STAGE B ADDRESS (2 words) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	m68ki_push_32(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_fetch ? m68ki_aerr_address :
+	              CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_lrmw ? REG_PC : 0);
+#else
 	m68ki_push_32(0);
+#endif
 
 	/* INTERNAL REGISTER (4 words) */
 	m68ki_push_32(0);
 	m68ki_push_32(0);
 
 	/* DATA OUTPUT BUFFER (2 words) */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	m68ki_push_32(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_frame && !m68ki_cpu.mmu030_fault_fetch && m68ki_aerr_write_mode==MODE_WRITE ? m68ki_cpu.mmu030_fault_write_value : 0);
+#else
 	m68ki_push_32(0);
+#endif
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -1728,7 +2420,7 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* DATA CYCLE FAULT ADDRESS (2 words) */
-	m68ki_push_32(0);
+	m68ki_push_32(m68ki_aerr_address);
 
 	/* INSTRUCTION PIPE STAGE B */
 	m68ki_push_16(0);
@@ -1737,7 +2429,7 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 	m68ki_push_16(0);
 
 	/* SPECIAL STATUS REGISTER */
-	m68ki_push_16(0);
+	m68ki_push_16(m68ki_aerr_special_status());
 
 	/* INTERNAL REGISTER */
 	m68ki_push_16(0);
@@ -1753,11 +2445,39 @@ static inline void m68ki_stack_frame_1011(uint sr, uint vector, uint pc)
 }
 
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+static inline int m68ki_030_defer_trace(uint32 frame_sp,uint32 instruction_pc)
+{
+	unsigned i;
+	for(i=0;i<64 && m68ki_cpu.mmu030_deferred_trace[i][0];i++) {}
+	if(i==64) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return 0; }
+	m68ki_cpu.mmu030_deferred_trace[i][0]=1;
+	m68ki_cpu.mmu030_deferred_trace[i][1]=frame_sp;
+	m68ki_cpu.mmu030_deferred_trace[i][2]=instruction_pc;
+	return 1;
+}
+static inline void m68ki_030_resume_trace(uint32 frame_sp)
+{
+	unsigned i;
+	if(CPU_TYPE!=CPU_TYPE_030) return;
+	for(i=0;i<64;i++) if(m68ki_cpu.mmu030_deferred_trace[i][0] &&
+	                         m68ki_cpu.mmu030_deferred_trace[i][1]==frame_sp) {
+		REG_PPC=m68ki_cpu.mmu030_deferred_trace[i][2];
+		m68ki_tracing|=0x8000u;
+		m68ki_cpu.mmu030_deferred_trace[i][0]=0;
+		return;
+	}
+}
+#endif
+
 /* Used for Group 2 exceptions.
  * These stack a type 2 frame on the 020.
  */
 static inline void m68ki_exception_trap(uint vector)
 {
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	unsigned deferred=CPU_TYPE==CPU_TYPE_030 && (m68ki_tracing&0xc000u);
+#endif
 	uint sr = m68ki_init_exception();
 
 	if(CPU_TYPE_IS_010_LESS(CPU_TYPE))
@@ -1765,6 +2485,9 @@ static inline void m68ki_exception_trap(uint vector)
 	else
 		m68ki_stack_frame_0010(sr, vector);
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if(deferred && !m68ki_030_defer_trace(REG_A[7],REG_PPC)) return;
+#endif
 	m68ki_jump_vector(vector);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
@@ -1774,8 +2497,14 @@ static inline void m68ki_exception_trap(uint vector)
 /* Trap#n stacks a 0 frame but behaves like group2 otherwise */
 static inline void m68ki_exception_trapN(uint vector)
 {
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	unsigned deferred=CPU_TYPE==CPU_TYPE_030 && (m68ki_tracing&0xc000u);
+#endif
 	uint sr = m68ki_init_exception();
 	m68ki_stack_frame_0000(REG_PC, sr, vector);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if(deferred && !m68ki_030_defer_trace(REG_A[7],REG_PPC)) return;
+#endif
 	m68ki_jump_vector(vector);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
@@ -1786,6 +2515,11 @@ static inline void m68ki_exception_trapN(uint vector)
 static inline void m68ki_exception_trace(void)
 {
 	uint sr = m68ki_init_exception();
+#if M68K_EMULATE_060
+    uint target=0;
+    if(CPU_TYPE_IS_060(CPU_TYPE))
+        target=m68ki_read_data_32(REG_VBR+(EXCEPTION_TRACE<<2));
+#endif
 
 	if(CPU_TYPE_IS_010_LESS(CPU_TYPE))
 	{
@@ -1800,7 +2534,11 @@ static inline void m68ki_exception_trace(void)
 	else
 		m68ki_stack_frame_0010(sr, EXCEPTION_TRACE);
 
-	m68ki_jump_vector(EXCEPTION_TRACE);
+#if M68K_EMULATE_060
+    if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_jump(target);
+    else
+#endif
+        m68ki_jump_vector(EXCEPTION_TRACE);
 
 	/* Trace nullifies a STOP instruction */
 	CPU_STOPPED &= ~STOP_LEVEL_STOP;
@@ -1813,6 +2551,13 @@ static inline void m68ki_exception_trace(void)
 static inline void m68ki_exception_privilege_violation(void)
 {
 	uint sr = m68ki_init_exception();
+#if M68K_EMULATE_060
+    uint target=0;
+    /* Hatari's 060 exception entry reads the vector before stacking. This is
+     * observable with MMIO/faults and must not be deferred to jump_vector. */
+    if(CPU_TYPE_IS_060(CPU_TYPE))
+        target=m68ki_read_data_32(REG_VBR+(EXCEPTION_PRIVILEGE_VIOLATION<<2));
+#endif
 
 	#if M68K_EMULATE_ADDRESS_ERROR == OPT_ON
 	if(CPU_TYPE_IS_000(CPU_TYPE))
@@ -1822,6 +2567,10 @@ static inline void m68ki_exception_privilege_violation(void)
 	#endif /* M68K_EMULATE_ADDRESS_ERROR */
 
 	m68ki_stack_frame_0000(REG_PPC, sr, EXCEPTION_PRIVILEGE_VIOLATION);
+#if M68K_EMULATE_060
+    if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_jump(target);
+    else
+#endif
 	m68ki_jump_vector(EXCEPTION_PRIVILEGE_VIOLATION);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
@@ -1832,40 +2581,253 @@ extern jmp_buf m68ki_bus_error_jmp_buf;
 
 #define m68ki_check_bus_error_trap() setjmp(m68ki_bus_error_jmp_buf)
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+static inline uint32 m68ki_030_restart_allocate(void)
+{
+	unsigned slot;
+	for(slot=0;slot<64 && m68ki_cpu.mmu030_restart_pool[slot][0];slot++) {}
+	if(slot==64) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); longjmp(m68ki_bus_error_jmp_buf,1); }
+	m68ki_cpu.mmu030_restart_generation=(m68ki_cpu.mmu030_restart_generation+1)&0x03ffffffu;
+	if(!m68ki_cpu.mmu030_restart_generation) m68ki_cpu.mmu030_restart_generation=1;
+	m68ki_cpu.mmu030_restart_pool[slot][0]=(m68ki_cpu.mmu030_restart_generation<<6)|slot;
+	return m68ki_cpu.mmu030_restart_pool[slot][0];
+}
+static inline uint32 m68ki_030_suspend_pending(void)
+{
+	uint32 token,*p; unsigned i;
+	if(CPU_TYPE!=CPU_TYPE_030 || !(m68ki_cpu.mmu030_resume_meta || m68ki_cpu.mmu030_replay_meta ||
+	   m68ki_cpu.mmu030_replay_run_count || m68ki_cpu.mmu030_replay_journal_count || m68ki_cpu.mmu030_manual_meta || m68ki_cpu.mmu030_manual_fetch_valid)) return 0;
+	for(i=0;i<64 && m68ki_cpu.mmu030_restart_pool[i][0];i++) {}
+	if(i==64) { CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); return 0; }
+	token=m68ki_030_restart_allocate(); p=m68ki_cpu.mmu030_restart_pool[token&63];
+	p[1]=m68ki_cpu.mmu030_resume_pc; p[2]=m68ki_cpu.mmu030_resume_address;
+	p[3]=m68ki_cpu.mmu030_resume_value; p[4]=m68ki_cpu.mmu030_resume_meta;
+	p[5]=m68ki_cpu.mmu030_replay_address; p[6]=m68ki_cpu.mmu030_replay_value; p[7]=m68ki_cpu.mmu030_replay_meta;
+	p[8]=m68ki_cpu.mmu030_replay2_address; p[9]=m68ki_cpu.mmu030_replay2_value; p[10]=m68ki_cpu.mmu030_replay2_meta;
+	p[11]=m68ki_cpu.mmu030_replay_run_base; p[12]=m68ki_cpu.mmu030_replay_run_meta;
+	p[13]=m68ki_cpu.mmu030_replay_run_count; p[14]=m68ki_cpu.mmu030_replay_run_index;
+	for(i=0;i<16;i++) p[15+i]=m68ki_cpu.mmu030_replay_run_values[i];
+	p[31]=m68ki_cpu.mmu030_replay_journal_count; p[32]=m68ki_cpu.mmu030_replay_journal_index;
+	for(i=0;i<96;i++) p[33+i]=((uint32*)m68ki_cpu.mmu030_replay_journal)[i];
+	p[130]=m68ki_cpu.mmu030_manual_pc; p[131]=m68ki_cpu.mmu030_manual_address;
+	p[132]=m68ki_cpu.mmu030_manual_value; p[133]=m68ki_cpu.mmu030_manual_meta;
+	p[134]=m68ki_cpu.mmu030_manual_fetch_pc; p[135]=m68ki_cpu.mmu030_manual_fetch_address;
+	p[136]=m68ki_cpu.mmu030_manual_fetch_value; p[137]=m68ki_cpu.mmu030_manual_fetch_valid;
+	m68ki_cpu.mmu030_resume_meta=m68ki_cpu.mmu030_replay_meta=m68ki_cpu.mmu030_replay2_meta=0;
+	m68ki_cpu.mmu030_replay_run_count=m68ki_cpu.mmu030_replay_journal_count=0;
+	m68ki_cpu.mmu030_manual_meta=0;
+	m68ki_cpu.mmu030_manual_fetch_valid=0;
+	return token;
+}
+static inline void m68ki_030_bind_interrupt(uint32 token,uint32 frame_sp)
+{
+	if(token) {
+		m68ki_cpu.mmu030_restart_pool[token&63][129]=frame_sp;
+		m68ki_cpu.mmu030_suspended[token&63]=token;
+	}
+}
+static inline void m68ki_030_restore_interrupt(uint32 frame_sp,uint32 pc)
+{
+	unsigned slot,i; uint32 token,*p;
+	if(CPU_TYPE!=CPU_TYPE_030) return;
+	for(slot=0;slot<64;slot++) {
+		token=m68ki_cpu.mmu030_suspended[slot]; p=m68ki_cpu.mmu030_restart_pool[slot];
+		if(!token || p[0]!=token || p[129]!=frame_sp) continue;
+		if(p[1]==pc) {
+			m68ki_cpu.mmu030_resume_pc=p[1]; m68ki_cpu.mmu030_resume_address=p[2];
+			m68ki_cpu.mmu030_resume_value=p[3]; m68ki_cpu.mmu030_resume_meta=p[4];
+			m68ki_cpu.mmu030_replay_address=p[5]; m68ki_cpu.mmu030_replay_value=p[6]; m68ki_cpu.mmu030_replay_meta=p[7];
+			m68ki_cpu.mmu030_replay2_address=p[8]; m68ki_cpu.mmu030_replay2_value=p[9]; m68ki_cpu.mmu030_replay2_meta=p[10];
+			m68ki_cpu.mmu030_replay_run_base=p[11]; m68ki_cpu.mmu030_replay_run_meta=p[12];
+			m68ki_cpu.mmu030_replay_run_count=p[13]; m68ki_cpu.mmu030_replay_run_index=p[14];
+			for(i=0;i<16;i++) m68ki_cpu.mmu030_replay_run_values[i]=p[15+i];
+			m68ki_cpu.mmu030_replay_journal_count=p[31]; m68ki_cpu.mmu030_replay_journal_index=p[32];
+			for(i=0;i<96;i++) ((uint32*)m68ki_cpu.mmu030_replay_journal)[i]=p[33+i];
+			m68ki_cpu.mmu030_manual_pc=p[130]; m68ki_cpu.mmu030_manual_address=p[131];
+			m68ki_cpu.mmu030_manual_value=p[132]; m68ki_cpu.mmu030_manual_meta=p[133];
+			m68ki_cpu.mmu030_manual_fetch_pc=p[134]; m68ki_cpu.mmu030_manual_fetch_address=p[135];
+			m68ki_cpu.mmu030_manual_fetch_value=p[136]; m68ki_cpu.mmu030_manual_fetch_valid=p[137];
+		}
+		m68ki_cpu.mmu030_suspended[slot]=0; p[0]=0; return;
+	}
+}
+#endif
+
 /* Exception for bus error */
-static inline void m68ki_exception_bus_error(void)
+static inline void m68ki_exception_bus_error_ex(int from_mem_callback)
 {
 	int i;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	uint32 split_meta=0, split_address=0, split_value=0, split_pc=0;
+	uint32 read_address=0, read_value=0, read_meta=0;
+	uint32 read2_address=0, read2_value=0, read2_meta=0;
+	uint32 run_count=0, run_base=0, run_meta=0, run_values[16], pool_token=0;
+	uint32 journal_count=0;
+	static const unsigned run_offsets[8]={28,32,40,48,76,80,84,88};
+	static const unsigned journal_offsets[9]={20,28,32,40,48,76,80,84,88};
+#endif
+#if M68K_EMULATE_060
+    if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_cpu.mmu060_frame_active) {
+        /* A vector/stack bus fault during the 060 format-4 entry cannot be
+         * restarted by building another frame. Abort to the core's trap. */
+        m68ki_cpu.mmu060_frame_active=0;
+        CPU_STOPPED=STOP_LEVEL_HALT;
+        SET_CYCLES(0);
+        longjmp(m68ki_bus_error_jmp_buf,1);
+    }
+#endif
 
-	/* If we were processing a bus error, address error, or reset,
-	 * while writing the stack frame, this is a catastrophic failure.
-	 * Halt the CPU
-	 */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* A bus error fetching the first opcode of a bus-error handler (or
+	 * following reset) is also a double bus fault. */
+	if(CPU_TYPE==CPU_TYPE_030 && CPU_RUN_MODE==RUN_MODE_BERR_AERR_RESET &&
+	   m68ki_cpu.mmu030_fault_fetch) {
+		CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); longjmp(m68ki_bus_error_jmp_buf,1);
+	}
+#endif
 	if(CPU_RUN_MODE == RUN_MODE_BERR_AERR_RESET_WSF)
 	{
 		m68k_read_memory_8(0x00ffff01);
 		CPU_STOPPED = STOP_LEVEL_HALT;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		if(CPU_TYPE==CPU_TYPE_030) { SET_CYCLES(0); longjmp(m68ki_bus_error_jmp_buf,1); }
+#endif
 		return;
 	}
 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
 
-	/* Use up some clock cycles and undo the instruction's cycles */
-	USE_CYCLES(CYC_EXCEPTION[EXCEPTION_BUS_ERROR] - CYC_INSTRUCTION[REG_IR]);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* Never silently repeat unrecorded I/O if an unusually complex faulting
+	 * instruction exceeds the experimental journal's capacity. */
+	if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_read_count>2 &&
+	   !m68ki_cpu.mmu030_read_run_count && m68ki_cpu.mmu030_journal_count>32) {
+		CPU_STOPPED=STOP_LEVEL_HALT; SET_CYCLES(0); longjmp(m68ki_bus_error_jmp_buf,1);
+	}
+	if(CPU_TYPE==CPU_TYPE_030 && ((m68ki_cpu.mmu030_fault_frame && !m68ki_cpu.mmu030_fault_fetch) || m68ki_cpu.mmu030_split_meta || (m68ki_cpu.mmu030_read_count && m68ki_cpu.mmu030_read_count<=2) || m68ki_cpu.mmu030_read_run_count>=3 || (m68ki_cpu.mmu030_journal_count>=3 && m68ki_cpu.mmu030_journal_count<=32))) {
+		split_meta=m68ki_cpu.mmu030_split_meta;
+		if(!split_meta) split_meta=0x02000000u; /* one prior access; no split in progress */
+		split_address=m68ki_cpu.mmu030_split_address;
+		split_value=m68ki_cpu.mmu030_split_value;
+		split_pc=REG_PPC;
+		if(m68ki_cpu.mmu030_read_run_count>=3 && m68ki_cpu.mmu030_read_run_count<=16) {
+			run_count=m68ki_cpu.mmu030_read_run_count;
+			run_base=m68ki_cpu.mmu030_read_run_base;
+			run_meta=m68ki_cpu.mmu030_read_run_meta;
+			for(i=0;i<(int)run_count;i++) run_values[i]=m68ki_cpu.mmu030_read_run_values[i];
+			if(run_count>9) {
+				pool_token=m68ki_030_restart_allocate();
+				for(i=8;i<(int)run_count;i++) m68ki_cpu.mmu030_restart_pool[pool_token&63][i-7]=run_values[i];
+			}
+		}
+		if(!run_count && m68ki_cpu.mmu030_read_count>2 &&
+		   m68ki_cpu.mmu030_journal_count>=3 && m68ki_cpu.mmu030_journal_count<=32) {
+			journal_count=m68ki_cpu.mmu030_journal_count;
+			if(journal_count>3) {
+				pool_token=m68ki_030_restart_allocate();
+				for(i=0;i<(int)journal_count*3;i++)
+					m68ki_cpu.mmu030_restart_pool[pool_token&63][i+1]=((uint32*)m68ki_cpu.mmu030_journal)[i];
+			}
+		}
+		if(m68ki_cpu.mmu030_read_count && m68ki_cpu.mmu030_read_count<=2) {
+			read_address=m68ki_cpu.mmu030_read_address;
+			read_value=m68ki_cpu.mmu030_read_value;
+			read_meta=m68ki_cpu.mmu030_read_meta;
+			if(m68ki_cpu.mmu030_read_count==2) {
+				read2_address=m68ki_cpu.mmu030_read2_address;
+				read2_value=m68ki_cpu.mmu030_read2_value;
+				read2_meta=m68ki_cpu.mmu030_read2_meta;
+			}
+		}
+	}
+	m68ki_cpu.mmu030_split_meta=0;
+	m68ki_cpu.mmu030_fetch_active=0;
+	m68ki_cpu.mmu030_lrmw_active=0;
+#endif
 
+	if(!from_mem_callback)
+		USE_CYCLES(CYC_EXCEPTION[EXCEPTION_BUS_ERROR] - CYC_INSTRUCTION[REG_IR]);
+
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* Restore the pre-fault stack bank before restoring its saved A7. An
+	 * interrupt-vector fault can occur after exception entry switched S. */
+	if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_fault_frame)
+		m68ki_set_sr_noint(m68ki_cpu.mmu030_sr_save);
+#endif
 	for (i = 15; i >= 0; i--){
 		REG_DA[i] = REG_DA_SAVE[i];
 	}
 
 	uint sr = m68ki_init_exception();
 
-	/* Note: This is implemented for 68010 only! */
-	m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
+	if(CPU_TYPE == CPU_TYPE_030 || CPU_TYPE == CPU_TYPE_EC030)
+	{
+		if(CPU_INSTR_MODE == INSTRUCTION_YES)
+		{
+			m68ki_stack_frame_1011(sr, EXCEPTION_BUS_ERROR, REG_PPC);
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+			if(split_meta) {
+				/* Private restart data occupies otherwise unused internal words.
+				 * It travels with the frame, including through nested handlers. */
+				m68ki_write_32(REG_A[7]+56,journal_count ? (pool_token ? 0x6e000000u : 0x6f000000u)|(journal_count<<16) : run_count ? (run_count==9 ? 0x70000000u : 0x6d000000u)|(run_count<<16)|run_meta : 0x50303352u);
+				m68ki_write_32(REG_A[7]+60,split_address);
+				m68ki_write_32(REG_A[7]+64,split_value);
+				m68ki_write_32(REG_A[7]+68,split_pc);
+				m68ki_write_32(REG_A[7]+72,split_meta);
+				if(journal_count) {
+					if(pool_token) {
+						m68ki_write_16(REG_A[7]+8,pool_token>>16);
+						m68ki_write_16(REG_A[7]+52,pool_token);
+					} else for(i=0;i<9;i++) m68ki_write_32(REG_A[7]+journal_offsets[i],((uint32*)m68ki_cpu.mmu030_journal)[i]);
+				} else if(run_count) {
+					m68ki_write_32(REG_A[7]+20,run_base);
+					for(i=0;i<(int)run_count && i<8;i++) m68ki_write_32(REG_A[7]+run_offsets[i],run_values[i]);
+					if(pool_token) {
+						m68ki_write_16(REG_A[7]+8,pool_token>>16);
+						m68ki_write_16(REG_A[7]+52,pool_token);
+					} else if(run_count==9) {
+						m68ki_write_16(REG_A[7]+8,run_values[8]>>16);
+						m68ki_write_16(REG_A[7]+52,run_values[8]);
+					}
+				} else {
+					m68ki_write_32(REG_A[7]+76,read_address);
+					m68ki_write_32(REG_A[7]+80,read_value);
+					m68ki_write_32(REG_A[7]+84,read_meta);
+					m68ki_write_32(REG_A[7]+28,read2_address);
+					m68ki_write_32(REG_A[7]+32,read2_value);
+					m68ki_write_32(REG_A[7]+88,read2_meta);
+				}
+			}
+#endif
+		}
+		else
+			m68ki_stack_frame_1010(sr, EXCEPTION_BUS_ERROR, REG_PC);
+	}
+	else if(CPU_TYPE_IS_010(CPU_TYPE))
+		m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_BUS_ERROR);
+	else
+		m68ki_stack_frame_buserr(sr);
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* A vector fetch can fault after pending replay was suspended, but before
+	 * the interrupt frame was built. Attach it to the bus-error frame. */
+	if(CPU_TYPE==CPU_TYPE_030 && m68ki_cpu.mmu030_interrupt_token) {
+		m68ki_030_bind_interrupt(m68ki_cpu.mmu030_interrupt_token,REG_A[7]);
+		m68ki_cpu.mmu030_interrupt_token=0;
+	}
+#endif
 	m68ki_jump_vector(EXCEPTION_BUS_ERROR);
 
 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET;
 
-	longjmp(m68ki_bus_error_jmp_buf, 1);
+	if(from_mem_callback)
+		USE_CYCLES(CYC_EXCEPTION[EXCEPTION_BUS_ERROR]);
+	else
+		longjmp(m68ki_bus_error_jmp_buf, 1);
+}
+
+static inline void m68ki_exception_bus_error(void)
+{
+	m68ki_exception_bus_error_ex(0);
 }
 
 extern int cpu_log_enabled;
@@ -1923,7 +2885,11 @@ static inline void m68ki_exception_illegal(void)
 static inline void m68ki_exception_format_error(void)
 {
 	uint sr = m68ki_init_exception();
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	m68ki_stack_frame_0000(CPU_TYPE==CPU_TYPE_030 ? REG_PPC : REG_PC, sr, EXCEPTION_FORMAT_ERROR);
+#else
 	m68ki_stack_frame_0000(REG_PC, sr, EXCEPTION_FORMAT_ERROR);
+#endif
 	m68ki_jump_vector(EXCEPTION_FORMAT_ERROR);
 
 	/* Use up some clock cycles and undo the instruction's cycles */
@@ -1947,8 +2913,22 @@ static inline void m68ki_exception_address_error(void)
 	}
 	CPU_RUN_MODE = RUN_MODE_BERR_AERR_RESET_WSF;
 
-	/* Note: This is implemented for 68000 only! */
-	m68ki_stack_frame_buserr(sr);
+	/* 68030: MAME Musashi と同様 1010/1011。scsiin 本体（PPC@$FC02xx）再突入のみ 0010。 */
+	if(CPU_TYPE == CPU_TYPE_030 || CPU_TYPE == CPU_TYPE_EC030)
+	{
+		if(REG_PPC >= 0x00fc0200u && REG_PPC <= 0x00fc02ffu)
+			m68ki_stack_frame_0010(sr, EXCEPTION_ADDRESS_ERROR);
+		else if(m68ki_aerr_address == REG_PPC)
+			m68ki_stack_frame_1010(sr, EXCEPTION_ADDRESS_ERROR, REG_PPC);
+		else
+			m68ki_stack_frame_1011(sr, EXCEPTION_ADDRESS_ERROR, REG_PPC);
+	}
+	else if(CPU_TYPE_IS_020_PLUS(CPU_TYPE))
+		m68ki_stack_frame_1010(sr, EXCEPTION_ADDRESS_ERROR, REG_PC);
+	else if(CPU_TYPE_IS_010(CPU_TYPE))
+		m68ki_stack_frame_1000(REG_PPC, sr, EXCEPTION_ADDRESS_ERROR);
+	else
+		m68ki_stack_frame_buserr(sr);
 
 	m68ki_jump_vector(EXCEPTION_ADDRESS_ERROR);
 
@@ -1968,6 +2948,9 @@ static inline void m68ki_exception_interrupt(uint int_level)
 	uint vector;
 	uint sr;
 	uint new_pc;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	uint32 suspended_token;
+#endif
 
 	#if M68K_EMULATE_ADDRESS_ERROR == OPT_ON
 	if(CPU_TYPE_IS_000(CPU_TYPE))
@@ -1997,6 +2980,11 @@ static inline void m68ki_exception_interrupt(uint int_level)
 		return;
 
 	/* Start exception processing */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	suspended_token=m68ki_030_suspend_pending();
+	if(CPU_STOPPED) return;
+	m68ki_cpu.mmu030_interrupt_token=suspended_token;
+#endif
 	sr = m68ki_init_exception();
 
 	/* Set the interrupt mask to the level of the one being serviced */
@@ -2005,13 +2993,25 @@ static inline void m68ki_exception_interrupt(uint int_level)
 	/* Get the new PC */
 	new_pc = m68ki_read_data_32((vector<<2) + REG_VBR);
 
+#if defined(PX68K_DUAL_CPU)
+	/* X68k drivers may store handler+1 in the vector table (MIDDRV). */
+	if(new_pc & 1u)
+		new_pc &= ~1u;
+#endif
+
 	/* If vector is uninitialized, call the uninitialized interrupt vector */
-	if(new_pc == 0)
+	if(new_pc == 0 && !CPU_TYPE_IS_060(CPU_TYPE))
 		new_pc = m68ki_read_data_32((EXCEPTION_UNINITIALIZED_INTERRUPT<<2) + REG_VBR);
 
 	/* Generate a stack frame */
 	m68ki_stack_frame_0000(REG_PC, sr, vector);
-	if(FLAG_M && CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	m68ki_030_bind_interrupt(suspended_token,REG_A[7]);
+	m68ki_cpu.mmu030_interrupt_token=0;
+#endif
+	if(CPU_TYPE_IS_060(CPU_TYPE))
+        FLAG_M = 0; /* Single supervisor stack; stacked SR retains the old M. */
+	else if(FLAG_M && CPU_TYPE_IS_EC020_PLUS(CPU_TYPE))
 	{
 		/* Create throwaway frame */
 		m68ki_set_sm_flag(FLAG_S);	/* clear M */
@@ -2034,6 +3034,11 @@ static inline void m68ki_exception_interrupt(uint int_level)
 /* ASG: Check for interrupts */
 static inline void m68ki_check_interrupts(void)
 {
+#if M68K_EMULATE_060_FPU
+    if(m68ki_cpu.fpu060_bus_diagnostic.reason) return;
+#endif
+    /* MC68060UM 11.1.2: execute one handler instruction before any IRQ. */
+    if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_cpu.exception_instruction_pending) return;
 	if(m68ki_cpu.nmi_pending)
 	{
 		m68ki_cpu.nmi_pending = 0;

@@ -40,6 +40,8 @@ typedef struct {
     unsigned mcp_layers;
     int clock_mhz; /* 0 = unset, keep the core's own default (10Mhz) */
     int ram_mb;    /* 0 = unset, keep the core's own default (2MB) */
+    const char *cpu_type; /* NULL = default ("68000"), or "68030" / "68040" */
+    int ext_mem;          /* 0 = off, 1 = TS-6BE16 (16MB), 2 = 256MB */
 } px68k_args_t;
 
 static const mcp_tool_definition_t g_control_tools[] = {
@@ -474,6 +476,14 @@ static int parse_args(int argc, char **argv, px68k_args_t *args)
             args->clock_mhz = atoi(argv[++i]);
         else if (strcmp(argv[i], "--ram") == 0 && i + 1 < argc)
             args->ram_mb = atoi(argv[++i]);
+        else if ((strcmp(argv[i], "--cpu") == 0 || strcmp(argv[i], "--machine") == 0) && i + 1 < argc)
+            args->cpu_type = argv[++i];
+        else if (strcmp(argv[i], "--ext-mem") == 0)
+            args->ext_mem = 1;
+        else if (strcmp(argv[i], "--ext-mem-experimental") == 0)
+            args->ext_mem = 2;
+        else if (strcmp(argv[i], "--no-ext-mem") == 0)
+            args->ext_mem = 0;
         else if (argv[i][0] != '-')
             args->content_path = argv[i];
         else
@@ -841,8 +851,10 @@ int main(int argc, char **argv)
     if (!parse_args(argc, argv, &args))
     {
         fprintf(stderr,
-            "usage: %s [--mcp] [--no-window] [--mcp-layers l0,l1,...|all] [--system-dir DIR] [--clock MHZ] [--ram MB] [--dump-frame PATH.png] [--dump-after-frames N] CONTENT\n"
+            "usage: %s [--mcp] [--no-window] [--mcp-layers l0,l1,...|all] [--system-dir DIR] [--cpu 68000|68030|68040] [--ext-mem] [--clock MHZ] [--ram MB] [--dump-frame PATH.png] [--dump-after-frames N] CONTENT\n"
             "  --no-window   Run without opening an SDL2 GUI window (headless mode)\n"
+            "  --cpu TYPE    CPU / machine type: 68000 (default), 68030, or 68040\n"
+            "  --ext-mem     Enable X68030 expansion RAM (TS-6BE16 16MB)\n"
             "  --clock MHZ   CPU clock speed: one of 10, 16, 25, 33, 66, 100 (default: 10)\n"
             "  --ram MB      Main RAM size in MB, 1-12 (default: 2)\n",
             argv[0]);
@@ -865,6 +877,13 @@ int main(int argc, char **argv)
         fprintf(stderr, "invalid --ram value (use 1-12)\n");
         return 1;
     }
+    if (args.cpu_type && !px68k_frontend_set_cpu(args.cpu_type))
+    {
+        fprintf(stderr, "invalid --cpu value: %s (use 68000, 68030, or 68040)\n", args.cpu_type);
+        return 1;
+    }
+    if (args.ext_mem)
+        px68k_frontend_set_ext_mem(args.ext_mem);
 
     if (!px68k_frontend_init())
     {

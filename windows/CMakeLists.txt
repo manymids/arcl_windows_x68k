@@ -9,6 +9,7 @@ set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_STANDARD 14)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_OBJECT_PATH_MAX 160)
 
 if(NOT CORE_DIR)
     set(CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../px68k-libretro)
@@ -24,13 +25,14 @@ find_package(PkgConfig REQUIRED)
 pkg_check_modules(SDL2 REQUIRED sdl2)
 pkg_check_modules(ZLIB_PC REQUIRED zlib)
 
-# Source list mirrors px68k-libretro/Makefile.common exactly (C68K backend,
-# the project's only supported backend; see x68k_mcp.md 0.1/3.1). The core
-# itself is compiled unmodified.
+# Source list mirrors px68k-libretro/Makefile.common with PX68K_DUAL_CPU
+# (C68K 68000 + Musashi 68030/040 runtime dispatch).
 set(CORE_C_SOURCES
-    ${CORE_DIR}/m68000/m68000.c
     ${CORE_DIR}/m68000/c68k/c68k.c
     ${CORE_DIR}/m68000/c68k/c68kexec.c
+    ${CORE_DIR}/m68000/musashi/m68kcpu.c
+    ${CORE_DIR}/m68000/musashi/m68kops.c
+    ${CORE_DIR}/m68000/musashi/softfloat/softfloat.c
 
     ${CORE_DIR}/x68k/adpcm.c
     ${CORE_DIR}/x68k/bg.c
@@ -52,6 +54,7 @@ set(CORE_C_SOURCES
     ${CORE_DIR}/x68k/pia.c
     ${CORE_DIR}/x68k/rtc.c
     ${CORE_DIR}/x68k/sasi.c
+    ${CORE_DIR}/x68k/spc030.c
     ${CORE_DIR}/x68k/scc.c
     ${CORE_DIR}/x68k/scsi.c
     ${CORE_DIR}/x68k/sram.c
@@ -108,6 +111,11 @@ set(FRONTEND_SOURCES
     arcl_opm.c
     arcl_watchpoint.c
     base64.c
+    cpu_dispatch.c
+    cpu_c68k_impl.c
+    cpu_musashi_impl.c
+    px68k_m68030_fline.c
+    frontend_cpu_win.c
     frontend_core.c
     m68k_disasm.c
     mcp_json.c
@@ -130,22 +138,37 @@ target_include_directories(arcl_windows_x68k PRIVATE
     ${CORE_DIR}/x68k
     ${CORE_DIR}/fmgen
     ${CORE_DIR}/m68000
+    ${CORE_DIR}/m68000/musashi
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${SDL2_INCLUDE_DIRS}
     ${ZLIB_PC_INCLUDE_DIRS}
 )
 target_link_directories(arcl_windows_x68k PRIVATE ${SDL2_LIBRARY_DIRS} ${ZLIB_PC_LIBRARY_DIRS})
 
-# Matches px68k-libretro/Makefile.libretro's `platform=win` definitions
-# (C68K backend, VFS glue, Mercury sound board disabled on Windows).
+# Dual CPU (C68K + Musashi 030/040): per-source backend defines isolate C68K
+# vs Musashi inside m68000.c wrappers.
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_c68k_impl.c
+    ${CORE_DIR}/m68000/c68k/c68k.c
+    ${CORE_DIR}/m68000/c68k/c68kexec.c
+    PROPERTIES COMPILE_DEFINITIONS "HAVE_C68K;C68K_NO_JUMP_TABLE;PX68K_DUAL_CPU"
+)
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_musashi_impl.c
+    ${CORE_DIR}/m68000/musashi/m68kcpu.c
+    ${CORE_DIR}/m68000/musashi/m68kops.c
+    ${CORE_DIR}/m68000/musashi/softfloat/softfloat.c
+    PROPERTIES COMPILE_DEFINITIONS "HAVE_MUSASHI;PX68K_DUAL_CPU"
+)
+
 # ARCL_WATCHPOINT enables the minimal-diff hook points added to
 # x68k/mem_wrap.c for the L2 debug layer (x68k_mcp.md 0.1.1); undefining it
 # reverts mem_wrap.c to byte-identical upstream behavior.
 target_compile_definitions(arcl_windows_x68k PRIVATE
     __LIBRETRO__
     NO_MERCURY
-    HAVE_C68K
-    C68K_NO_JUMP_TABLE
+    PX68K_DUAL_CPU
+    HAVE_NO_LANGEXTRA
     USE_LIBRETRO_VFS
     PX68K_VERSION="0.15+"
     GIT_VERSION=""

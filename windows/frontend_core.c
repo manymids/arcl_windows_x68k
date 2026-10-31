@@ -16,6 +16,8 @@
 
 #include "libretro.h"
 #include "prop.h" /* for Config.NoWaitMode, see px68k_frontend_init() */
+#include "px68k_frontend_cpu.h"
+#include "x68k/x68kmemory.h"
 
 /* <SDL.h> is safe here (unlike real <windows.h>): it doesn't pull in
  * windows.h itself (only SDL_syswm.h/SDL_egl.h/SDL_opengl*.h do, and none
@@ -38,6 +40,7 @@ static char g_log_path[PX68K_PATH_MAX];
  * the core keeps its own built-in default. */
 static char g_clock_var_value[16];
 static char g_ram_var_value[16];
+static int g_ext_mem_mode = 0;
 static FILE *g_log_file;
 static double g_fps = 61.0; /* overwritten by retro_get_system_av_info() */
 
@@ -359,6 +362,38 @@ bool px68k_frontend_set_ram_size_mb(int mb)
     return true;
 }
 
+bool px68k_frontend_set_cpu(const char *cpu)
+{
+    if (!cpu || !cpu[0])
+        return false;
+    if (_stricmp(cpu, "68000") == 0 || _stricmp(cpu, "x68000") == 0 ||
+        _stricmp(cpu, "000") == 0)
+    {
+        px68k_frontend_set_machine_68030(0);
+        return true;
+    }
+    if (_stricmp(cpu, "68030") == 0 || _stricmp(cpu, "x68030") == 0 ||
+        _stricmp(cpu, "030") == 0)
+    {
+        px68k_frontend_set_machine_68030(1);
+        px68k_frontend_set_mpu_68040(0);
+        return true;
+    }
+    if (_stricmp(cpu, "68040") == 0 || _stricmp(cpu, "x68040") == 0 ||
+        _stricmp(cpu, "040") == 0)
+    {
+        px68k_frontend_set_machine_68030(1);
+        px68k_frontend_set_mpu_68040(1);
+        return true;
+    }
+    return false;
+}
+
+void px68k_frontend_set_ext_mem(int mode)
+{
+    g_ext_mem_mode = mode;
+}
+
 void px68k_frontend_set_key(unsigned retro_key, int pressed)
 {
     if (retro_key >= PX68K_KEY_COUNT)
@@ -550,6 +585,12 @@ void px68k_frontend_run_frame(void)
      * pre_main(), so a one-shot assignment right after retro_init() gets
      * silently clobbered on frame 1. */
     Config.NoWaitMode = 1;
+    if (px68k_musashi_wants_030() && g_ext_mem_mode > 0)
+    {
+        px68k_extmem_alloc(g_ext_mem_mode);
+        Config.ExtMem030 = EXTMEM ? g_ext_mem_mode : 0;
+        px68k_cpu_apply_address_mask();
+    }
     retro_run();
     g_core_primed = 1;
 }

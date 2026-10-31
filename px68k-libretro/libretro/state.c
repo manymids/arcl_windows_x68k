@@ -508,6 +508,88 @@ int PX68KSS_StateAction(void *st_p, int load, int data_only, SFORMAT *sf, const 
    return PX68KSS_StateAction_internal(st, load, 0, &love);
 }
 
+int PX68KSS_Check030Memory(const void *data, size_t size, bool fast, uint32_t current_size, unsigned current_profile)
+{
+   const uint8_t *p=(const uint8_t *)data;
+   size_t pos=32;
+   uint32_t saved_size=0, profile=0; int found_main=0, profile_present=0, legacy_experimental=0;
+   if(!p || size<32 || (memcmp(p,"PX68KSVST",9) && memcmp(p,"PX68KSVESTATE",13))) return 0;
+   /* The frontend may allocate a larger buffer than the actual fast state. */
+   {
+      uint32_t declared=PX68K_de32lsb(p+20);
+      if(declared<32 || (size_t)declared>size) return 0;
+      size=declared;
+   }
+   while(pos<=size && size-pos>=36) {
+      uint32_t length=PX68K_de32lsb(p+pos+32);
+      size_t start=pos+36, end;
+      int main_chunk=!memcmp(p+pos,"MAIN",4) && p[pos+4]==0;
+      int cpu_chunk=!memcmp(p+pos,"MUSASHI_CPU",11) && p[pos+11]==0;
+      if((size_t)length>size-start) return 0;
+      end=start+length;
+      if(main_chunk) {
+         found_main=1;
+         if(fast) {
+            /* MAIN begins with RAM; the next field is EXTRAM030 when
+             * present, otherwise the 4-byte boundary or legacy SRAM. */
+            uint32_t ram_size, next_size;
+            if(end-start<4) return 0;
+            ram_size=PX68K_de32lsb(p+start); start+=4;
+            if((size_t)ram_size>end-start) return 0;
+            start+=ram_size;
+            if(end-start<4) return 0;
+            next_size=PX68K_de32lsb(p+start);
+            if((size_t)next_size>end-start-4) return 0;
+            if(next_size==0x01000000u || next_size==0x10000000u) saved_size=next_size;
+            else if(next_size!=4 && next_size!=16384) return 0;
+            while(start<end) {
+               uint32_t bytes;
+               if(end-start<4) return 0;
+               bytes=PX68K_de32lsb(p+start); start+=4;
+               if((size_t)bytes>end-start) return 0;
+               if(bytes==4 && start+bytes==end) {
+                  uint32_t marker=PX68K_de32lsb(p+start);
+                  if((marker&0xfffffffeu)==0x30303030u) { profile=marker&1u; profile_present=1; }
+               }
+               start+=bytes;
+            }
+         } else {
+            while(start<end) {
+               uint8_t n=p[start++]; uint32_t bytes;
+               if((size_t)n>end-start || end-start-n<4) return 0;
+               bytes=PX68K_de32lsb(p+start+n);
+               if((size_t)bytes>end-start-n-4) return 0;
+               if(n==9 && !memcmp(p+start,"EXTRAM030",9)) saved_size=bytes;
+               if(n==15 && !memcmp(p+start,"PX68K030PROFILE",15)) {
+                  uint32_t marker;
+                  if(bytes!=4) return 0;
+                  marker=PX68K_de32lsb(p+start+n+4);
+                  if((marker&0xfffffffeu)!=0x30303030u) return 0;
+                  profile=marker&1u; profile_present=1;
+               }
+               start+=(size_t)n+4+bytes;
+            }
+         }
+      } else if(cpu_chunk && !fast) {
+         static const char old_name[]="m68ki_cpu.mmu_tc";
+         while(start<end) {
+            uint8_t n=p[start++]; uint32_t bytes;
+            if((size_t)n>end-start || end-start-n<4) return 0;
+            bytes=PX68K_de32lsb(p+start+n);
+            if((size_t)bytes>end-start-n-4) return 0;
+            if(n==sizeof(old_name)-1 && !memcmp(p+start,old_name,n)) legacy_experimental=1;
+            start+=(size_t)n+4+bytes;
+         }
+      }
+      pos=end;
+   }
+   if(!found_main || saved_size!=current_size) return 0;
+   if(profile_present) return profile==current_profile;
+   /* Old named experimental states lack a profile marker but contain the
+    * experimental-only CPU fields. Fast states are same-process runahead. */
+   return fast || !legacy_experimental || current_profile==1;
+}
+
 int PX68KSS_SaveSM(void *st_p, int a, int b, const void*c, const void*d, const void*e)
 {
    uint32_t sizy;

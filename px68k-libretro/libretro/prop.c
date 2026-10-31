@@ -59,7 +59,12 @@ static void LoadDefaults(void)
 	Config.MIDI_SW = 1;
 	Config.MIDI_Reset = 1;
 	Config.MIDI_Type = 1;
-	Config.XVIMode = 0;
+	/*
+	 * Keep externally preconfigured XVIMode (e.g. Android JNI set before loadGame)
+	 * so BIOS/model selection can be decided before WinX68k_LoadROMs().
+	 */
+	if (Config.XVIMode < 0 || Config.XVIMode > 3)
+		Config.XVIMode = 0;
 	Config.ToneMap = 0;
 	Config.ToneMapFile[0] = 0;
 	Config.MIDIDelay = Config.BufferSize*5;
@@ -68,6 +73,8 @@ static void LoadDefaults(void)
 	Config.JoyOrMouse = 1;
 
 	Config.NoWaitMode = 0;
+	Config.FastDrawMode = 0;
+	Config.NullVideoOnSkip = 0;
 	Config.AdjustFrameRates = 1;
 	Config.AudioDesyncHack = 0;
 

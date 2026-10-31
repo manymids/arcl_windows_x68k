@@ -33,6 +33,8 @@ void px68k_frontend_set_log_path(const char *path);
  * (10MHz / 2MB) in place, same as if this were never called at all. */
 bool px68k_frontend_set_clock_mhz(int mhz);   /* one of 10/16/25/33/66/100 */
 bool px68k_frontend_set_ram_size_mb(int mb);  /* 1..12 */
+bool px68k_frontend_set_cpu(const char *cpu); /* "68000" / "68030" / "68040" / "x68000" / "x68030" */
+void px68k_frontend_set_ext_mem(int mode);    /* 0 = off, 1 = TS-6BE16 (16MB), 2 = 256MB */
 
 /* Held-key state consumed by the core's keyboard polling (RETROK_* codes,
  * see libretro.h). The core only ever polls indices 0..319 (libretro.c's

@@ -4,6 +4,12 @@
 #include <stdint.h>
 #include "common.h"
 
+#if defined(PX68K_DUAL_CPU)
+/* Set after X68030 ROM load: 1 when rom30.dat provides FLOAT ROM at $FCE000. */
+extern int px68k_x68030_has_float_rom;
+void px68k_m68030_absorb_fline(void);
+#endif
+
 typedef struct
 {
 	uint32_t BufferSize;
@@ -18,6 +24,12 @@ typedef struct
 	int ToneMap;
 	char ToneMapFile[MAX_PATH];
 	int XVIMode;
+	/* X68030: enable 256 MiB expansion RAM at $01000000-$10FFFFFF */
+	int ExtMem030;
+	/* 060turbo board profile: local SIMM at $10000000 + UAE MMU/FPU */
+	int Accel060turbo;
+	/* Local SIMM size in MiB (16/32/64/128). 0 = default 16 when accel on. */
+	int LocalMemMB;
 	int Sound_LPF;
 	int SoundROMEO;
 	int MIDIDelay;
@@ -27,6 +39,8 @@ typedef struct
 	int JoyOrMouse;
 	int NoWaitMode;
 	uint8_t FrameRate;
+	int FastDrawMode;      /* Skip WinDraw_DrawLine() calls when line is clean */
+	int NullVideoOnSkip;   /* Send NULL video frames when frame-skipping */
 	int AdjustFrameRates;
 	int AudioDesyncHack;
 	int MenuFontSize; /* font size of menu, 0 = normal, 1 = large */

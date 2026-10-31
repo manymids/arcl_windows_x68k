@@ -9,6 +9,7 @@
 #include "../m68000/m68000.h"
 #include "ioc.h"
 #include "sasi.h"
+#include "spc030.h"
 #include "irqh.h"
 
 static uint8_t SASI_Buf[256];
@@ -123,10 +124,47 @@ error:
 	return 0;
 }
 
+static int sasi_use_x68030_port_stub(void)
+{
+	/*
+	 * X68030: external SASI at $E96000-$E9601F is not present (XEIJ 00,00,FF,FF).
+	 * HDD images on HDImage[] are served by internal SPC @ $E96020 (SPC030), even
+	 * when mounted via px68k -h / .hdf — do not enable SASI here on 030.
+	 */
+	return ((Config.XVIMode & 3) == 3);
+}
+
+static uint8_t sasi_absent_spc_read(uint32_t adr)
+{
+	int reg = (int)((adr - 0x00e96020u) & 31u);
+
+	switch (reg)
+	{
+	case 0x01: return 0x80; /* BDID: no host adapter */
+	case 0x0b: return 0;    /* PSNS: bus free */
+	case 0x0d: return 0;    /* SSTS: not initialized */
+	default:   return 0xff;
+	}
+}
+
 uint8_t FASTCALL SASI_Read(uint32_t adr)
 {
 	uint8_t ret = 0;
 	int16_t result;
+
+	if (adr >= 0x00e96020 && adr <= 0x00e9603f)
+	{
+		if (SPC030_IsActive())
+			return SPC030_Read(adr);
+		return sasi_absent_spc_read(adr);
+	}
+
+	/* X68030 without SASI HDD: stub $E96000-$E9601F (XEIJ 00,00,FF,FF pattern). */
+	if (sasi_use_x68030_port_stub() &&
+		adr >= 0x00e96000 && adr <= 0x00e9601f)
+	{
+		return (adr & 0x02) ? 0xff : 0x00;
+	}
 
 	if (adr==0xe96003)
 	{
@@ -302,6 +340,17 @@ void FASTCALL SASI_Write(uint32_t adr, uint8_t data)
 	int16_t result;
 	int i;
 	uint8_t bit;
+
+	if (adr >= 0x00e96020 && adr <= 0x00e9603f)
+	{
+		if (SPC030_IsActive())
+			SPC030_Write(adr, data);
+		return;
+	}
+
+	if (sasi_use_x68030_port_stub() &&
+	    adr >= 0x00e96000 && adr <= 0x00e9601f)
+		return;
 
 	if ( (adr==0xe96007)&&(SASI_Phase==0) )
 	{

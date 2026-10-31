@@ -45,11 +45,44 @@ extern unsigned char m68ki_cycles[][0x10000];
 extern void (*m68ki_instruction_jump_table[0x10000])(void); /* opcode handler jump table */
 extern void m68ki_build_opcode_table(void);
 
+#include <string.h>
 #include "m68kops.h"
 #include "m68kcpu.h"
 
+#if defined(PX68K_DUAL_CPU)
+#include "m68k.h"
+#endif
+
 #include "m68kfpu.c"
+#if M68K_EMULATE_060_FPU
+#include "m68k060_fpu_bridge.h"
+#else
+void m68k_set_fpu060_bus_halt_callback(void (*callback)(const m68k_fpu060_bus_diagnostic*)) {(void)callback;}
+void m68k_fpu060_bus_begin(uint32_t a,unsigned w,unsigned wr,unsigned k) {(void)a;(void)w;(void)wr;(void)k;}
+void m68k_fpu060_bus_end(void) {}
+unsigned m68k_get_fpu060_bus_diagnostic(m68k_fpu060_bus_diagnostic *out) {if(out) memset(out,0,sizeof(*out));return 0;}
+#endif
 #include "m68kmmu.h" /* uses some functions from m68kfpu.c which are static ! */
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+int (*m68ki_030_board_check)(uint32,unsigned,unsigned,unsigned);
+unsigned m68ki_030_data_active, m68ki_030_data_fc, m68ki_030_data_size;
+uint32 m68ki_030_data_logical;
+void m68ki_030_board_fault(uint32 logical,unsigned fc,unsigned size,unsigned write)
+{
+    m68ki_cpu.mmu030_fault_size=(uint8)size;
+    m68ki_cpu.mmu030_fault_frame=1;
+    m68ki_cpu.mmu030_fault_fetch=m68ki_cpu.mmu030_fetch_active;
+    m68ki_cpu.mmu030_fault_lrmw=m68ki_cpu.mmu030_lrmw_active;
+    m68ki_cpu.mmu030_fault_write_value=m68ki_cpu.mmu030_write_value;
+    m68ki_aerr_address=logical; m68ki_aerr_fc=fc;
+    m68ki_aerr_write_mode=write ? MODE_WRITE : MODE_READ;
+    CPU_INSTR_MODE=INSTRUCTION_YES;
+    m68ki_exception_bus_error();
+}
+#endif
+#if M68K_EMULATE_060
+#include "m68k060_mmu_access.h"
+#endif
 
 /* ======================================================================== */
 /* ================================= DATA ================================= */
@@ -74,6 +107,7 @@ const char *const m68ki_cpu_names[] =
 	"M68LC040",
 	"M68040",
 	"SCC68070",
+	"M68060 (experimental)",
 };
 #endif /* M68K_LOG_ENABLE */
 
@@ -593,12 +627,6 @@ static void default_set_fc_callback(unsigned int new_fc)
 	default_set_fc_callback_data = new_fc;
 }
 
-/* Called every instruction cycle prior to execution */
-static void default_instr_hook_callback(unsigned int pc)
-{
-	(void)pc;
-}
-
 
 #if M68K_EMULATE_ADDRESS_ERROR
 	#include <setjmp.h>
@@ -649,13 +677,15 @@ unsigned int m68k_get_reg(void* context, m68k_register_t regnum)
 									((cpu->c_flag & CFLAG_SET) >> 8);
 		case M68K_REG_SP:	return cpu->dar[15];
 		case M68K_REG_USP:	return cpu->s_flag ? cpu->sp[0] : cpu->dar[15];
-		case M68K_REG_ISP:	return cpu->s_flag && !cpu->m_flag ? cpu->dar[15] : cpu->sp[4];
+		case M68K_REG_ISP:	return cpu->s_flag && (!cpu->m_flag || cpu->cpu_type == CPU_TYPE_060) ? cpu->dar[15] : cpu->sp[4];
 		case M68K_REG_MSP:	return cpu->s_flag && cpu->m_flag ? cpu->dar[15] : cpu->sp[6];
 		case M68K_REG_SFC:	return cpu->sfc;
 		case M68K_REG_DFC:	return cpu->dfc;
 		case M68K_REG_VBR:	return cpu->vbr;
 		case M68K_REG_CACR:	return cpu->cacr;
 		case M68K_REG_CAAR:	return cpu->caar;
+		case M68K_REG_PCR: return cpu->pcr;
+		case M68K_REG_BUSCR: return cpu->buscr;
 		case M68K_REG_PREF_ADDR:	return cpu->pref_addr;
 		case M68K_REG_PREF_DATA:	return cpu->pref_data;
 		case M68K_REG_PPC:	return MASK_OUT_ABOVE_32(cpu->ppc);
@@ -667,7 +697,10 @@ unsigned int m68k_get_reg(void* context, m68k_register_t regnum)
 				case CPU_TYPE_010:		return (unsigned int)M68K_CPU_TYPE_68010;
 				case CPU_TYPE_EC020:	return (unsigned int)M68K_CPU_TYPE_68EC020;
 				case CPU_TYPE_020:		return (unsigned int)M68K_CPU_TYPE_68020;
+				case CPU_TYPE_EC030:	return (unsigned int)M68K_CPU_TYPE_68EC030;
+				case CPU_TYPE_030:		return (unsigned int)M68K_CPU_TYPE_68030;
 				case CPU_TYPE_040:		return (unsigned int)M68K_CPU_TYPE_68040;
+				case CPU_TYPE_060: return (unsigned int)M68K_CPU_TYPE_68060;
 			}
 			return M68K_CPU_TYPE_INVALID;
 		default:			return 0;
@@ -703,7 +736,7 @@ void m68k_set_reg(m68k_register_t regnum, unsigned int value)
 							else
 								REG_SP = MASK_OUT_ABOVE_32(value);
 							return;
-		case M68K_REG_ISP:	if(FLAG_S && !FLAG_M)
+		case M68K_REG_ISP:	if(FLAG_S && (!FLAG_M || CPU_TYPE_IS_060(CPU_TYPE)))
 								REG_SP = MASK_OUT_ABOVE_32(value);
 							else
 								REG_ISP = MASK_OUT_ABOVE_32(value);
@@ -718,6 +751,12 @@ void m68k_set_reg(m68k_register_t regnum, unsigned int value)
 		case M68K_REG_DFC:	REG_DFC = value & 7; return;
 		case M68K_REG_CACR:	REG_CACR = MASK_OUT_ABOVE_32(value); return;
 		case M68K_REG_CAAR:	REG_CAAR = MASK_OUT_ABOVE_32(value); return;
+		case M68K_REG_PCR:
+			if (CPU_TYPE_IS_060(CPU_TYPE)) REG_PCR = (REG_PCR & ~0x43u) | (value & 0x43u) | ((REG_PCR & 0x10000u) ? 2u : 0u);
+			return;
+		case M68K_REG_BUSCR:
+			if (CPU_TYPE_IS_060(CPU_TYPE)) REG_BUSCR = (REG_BUSCR & 0x50000000u) | (value & 0xa0000000u);
+			return;
 		case M68K_REG_PPC:	REG_PPC = MASK_OUT_ABOVE_32(value); return;
 		case M68K_REG_IR:	REG_IR = MASK_OUT_ABOVE_16(value); return;
 		case M68K_REG_CPU_TYPE: m68k_set_cpu_type(value); return;
@@ -773,14 +812,54 @@ void m68k_set_fc_callback(void  (*callback)(unsigned int new_fc))
 
 void m68k_set_instr_hook_callback(void  (*callback)(unsigned int pc))
 {
-	CALLBACK_INSTR_HOOK = callback ? callback : default_instr_hook_callback;
+	/* NULL means "no hook": the execute loop tests the pointer instead of
+	 * paying an indirect call to an empty default every instruction. */
+	CALLBACK_INSTR_HOOK = callback;
 }
+
+#if M68K_EMULATE_060
+/* Functional scheduling costs, deliberately not a cycle-accurate 060 model.
+ * Keep independent arrays: the legacy tables retain their original dimensions.
+ * Vector 61 uses the illegal-instruction entry cost as an explicit estimate. */
+static unsigned char m68ki_060_cycles[0x10000];
+static unsigned char m68ki_060_exception_cycles[256];
+static int m68ki_060_cycles_initialized;
+#endif
+
+#if M68K_EMULATE_060
+extern void (*m68ki_060_instruction_jump_table[0x10000])(void);
+#endif
 
 /* Set the CPU type. */
 void m68k_set_cpu_type(unsigned int cpu_type)
 {
 	switch(cpu_type)
 	{
+#if M68K_EMULATE_060
+		case M68K_CPU_TYPE_68060:
+			/* Reuse base scheduling constants, then select independent 060 tables. */
+			m68k_set_cpu_type(M68K_CPU_TYPE_68040);
+			CPU_TYPE = CPU_TYPE_060;
+            if(!m68ki_060_cycles_initialized)
+            {
+                unsigned op;
+                memcpy(m68ki_060_cycles, m68ki_cycles[4], sizeof(m68ki_060_cycles));
+                memcpy(m68ki_060_exception_cycles, m68ki_exception_cycle_table[4],
+                    sizeof(m68ki_060_exception_cycles));
+                /* Newly accepted debug/MMU opcodes must consume the budget.
+                 * Four cycles is a scheduling estimate, not hardware timing. */
+                for(op = 0; op < 0x10000; ++op)
+                    if(!m68ki_060_cycles[op]) m68ki_060_cycles[op] = 4;
+                m68ki_060_exception_cycles[61] = m68ki_060_exception_cycles[4];
+                m68ki_060_cycles_initialized = 1;
+            }
+            CYC_INSTRUCTION = m68ki_060_cycles;
+            CYC_EXCEPTION = m68ki_060_exception_cycles;
+			CPU_SR_MASK = 0xb71f; /* T0 absent; M exists without a separate MSP. */
+			HAS_PMMU = 0; /* P4: do not invoke the 030/040 walker. */
+			PMMU_ENABLED = 0;
+			return;
+#endif
 		case M68K_CPU_TYPE_68000:
 			CPU_TYPE         = CPU_TYPE_000;
 			CPU_ADDRESS_MASK = 0x00ffffff;
@@ -945,6 +1024,12 @@ void m68k_set_cpu_type(unsigned int cpu_type)
 /* ASG: removed per-instruction interrupt checks */
 int m68k_execute(int num_cycles)
 {
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	volatile int resumed_from_bus_fault=0;
+#endif
+#if M68K_EMULATE_060_FPU
+    if(m68ki_cpu.fpu060_bus_diagnostic.reason) {CPU_STOPPED|=STOP_LEVEL_HALT;return num_cycles;}
+#endif
 	/* eat up any reset cycles */
 	if (RESET_CYCLES) {
 	    int rc = RESET_CYCLES;
@@ -958,8 +1043,27 @@ int m68k_execute(int num_cycles)
 	SET_CYCLES(num_cycles);
 	m68ki_initial_cycles = num_cycles;
 
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	/* Install the bus trap before interrupt vector and stack accesses too. */
+	if(m68ki_check_bus_error_trap()!=0) {
+		resumed_from_bus_fault=1;
+		if(CPU_STOPPED) { SET_CYCLES(0); return m68ki_initial_cycles; }
+	}
+	if(!resumed_from_bus_fault) {
+		if(CPU_TYPE==CPU_TYPE_030) {
+			int i;
+			REG_PPC=REG_PC;
+			for(i=0;i<16;i++) REG_DA_SAVE[i]=REG_DA[i];
+			m68ki_cpu.mmu030_sr_save=(uint16)m68ki_get_sr();
+			m68ki_cpu.mmu030_fault_frame=m68ki_cpu.mmu030_fetch_active=m68ki_cpu.mmu030_lrmw_active=0;
+			m68ki_cpu.mmu030_read_count=m68ki_cpu.mmu030_read_run_count=m68ki_cpu.mmu030_journal_count=0;
+		}
+		m68ki_check_interrupts();
+	}
+#else
 	/* See if interrupts came in */
 	m68ki_check_interrupts();
+#endif
 
 	/* Make sure we're not stopped */
 	if(!CPU_STOPPED)
@@ -967,12 +1071,30 @@ int m68k_execute(int num_cycles)
 		/* Return point if we had an address error */
 		m68ki_set_address_error_trap(); /* auto-disable (see m68kcpu.h) */
 
+#if !defined(M68K_EXPERIMENTAL_030_WALK) || !M68K_EXPERIMENTAL_030_WALK
 		m68ki_check_bus_error_trap();
+#endif
 
 		/* Main loop.  Keep going until we run out of clock cycles */
 		do
 		{
-			int i;
+            int i;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+            m68ki_cpu.mmu030_fault_frame=0;
+            m68ki_cpu.mmu030_fault_fetch=0;
+            m68ki_cpu.mmu030_fetch_active=0;
+            m68ki_cpu.mmu030_lrmw_active=m68ki_cpu.mmu030_fault_lrmw=0;
+            m68ki_cpu.mmu030_read_count=0;
+            m68ki_cpu.mmu030_read_run_count=0;
+            m68ki_cpu.mmu030_journal_count=0;
+#endif
+            /* 060 samples between instructions, including after the first
+             * handler instruction inside a multi-instruction execute budget. */
+            if(CPU_TYPE_IS_060(CPU_TYPE))
+            {
+                m68ki_check_interrupts();
+                if(CPU_STOPPED || GET_CYCLES() <= 0) break;
+            }
 			/* Set tracing accodring to T1. (T0 is done inside instruction) */
 			m68ki_trace_t1(); /* auto-disable (see m68kcpu.h) */
 
@@ -989,11 +1111,50 @@ int m68k_execute(int num_cycles)
 			for (i = 15; i >= 0; i--){
 				REG_DA_SAVE[i] = REG_DA[i];
 			}
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+			if(CPU_TYPE==CPU_TYPE_030) m68ki_cpu.mmu030_sr_save=(uint16)m68ki_get_sr();
+#endif
+#if M68K_EMULATE_060
+            if(CPU_TYPE_IS_060(CPU_TYPE)) m68ki_cpu.mmu060_sr_save=m68ki_get_sr();
+#endif
 
+            if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_cpu.exception_instruction_pending)
+                m68ki_cpu.exception_instruction_pending = 2;
 			/* Read an instruction and call its handler */
+#if M68K_EMULATE_060_FPU
+            if(CPU_TYPE_IS_060(CPU_TYPE)) {
+                memset(&m68ki_cpu.fpu060_bus_log,0,sizeof(m68ki_cpu.fpu060_bus_log));
+                m68ki_cpu.fpu060_bus_opcode_ready=0;
+                /* Mode 2 observes only the opword. Its opcode is not yet
+                 * known, so a fetch fault keeps ordinary CPU semantics. */
+                m68ki_cpu.fpu060_bus_tracking=2;
+            }
+#endif
 			REG_IR = m68ki_read_imm_16();
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+			/* The handler's first opcode has been fetched; later faults in
+			 * the handler are ordinary nested exceptions. */
+			if(CPU_TYPE==CPU_TYPE_030 && CPU_RUN_MODE==RUN_MODE_BERR_AERR_RESET)
+				CPU_RUN_MODE=RUN_MODE_NORMAL;
+#endif
+#if M68K_EMULATE_060_FPU
+            m68ki_cpu.fpu060_bus_tracking=0;
+            m68ki_cpu.fpu060_bus_opcode_ready=CPU_TYPE_IS_060(CPU_TYPE);
+#endif
+#if M68K_EMULATE_060
+            if(CPU_TYPE_IS_060(CPU_TYPE))
+                m68ki_060_instruction_jump_table[REG_IR]();
+            else
+#endif
 			m68ki_instruction_jump_table[REG_IR]();
+#if M68K_EMULATE_060_FPU
+            m68ki_cpu.fpu060_bus_opcode_ready=0;
+            /* A fail-stop must not generate a later trace exception or frame. */
+            if(m68ki_cpu.fpu060_bus_diagnostic.reason) {SET_CYCLES(0);break;}
+#endif
 			USE_CYCLES(CYC_INSTRUCTION[REG_IR]);
+            if(CPU_TYPE_IS_060(CPU_TYPE) && m68ki_cpu.exception_instruction_pending == 2)
+                m68ki_cpu.exception_instruction_pending = 0;
 
 			/* Trace m68k_exception, if necessary */
 			m68ki_exception_if_trace(); /* auto-disable (see m68kcpu.h) */
@@ -1098,14 +1259,149 @@ void m68k_init(void)
 /* Trigger a Bus Error exception */
 void m68k_pulse_bus_error(void)
 {
+#if M68K_EMULATE_060
+    if(m68ki_060_host_physical_active) longjmp(m68ki_060_host_physical_trap,1);
+#if M68K_EMULATE_060_FPU
+    m68ki_060_fp_host_fault(m68ki_aerr_address,m68ki_aerr_write_mode);
+#endif
+#endif
 	m68ki_exception_bus_error();
+}
+
+/* Pulse address error from memory callback (68030 format-2 frame). */
+void px68k_cpu_pulse_address_error_from_mem(uint32_t fault_addr)
+{
+	px68k_cpu_pulse_address_error_from_mem_mode(fault_addr, MODE_WRITE);
+}
+
+void px68k_cpu_pulse_address_error_from_mem_mode(uint32_t fault_addr, unsigned mode)
+{
+	uint32_t ppc = REG_PPC & 0x00ffffffu;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_physical_active) longjmp(m68ki_030_physical_trap,1);
+#endif
+#if M68K_EMULATE_060
+    /* Keep board address errors inside the same FPU callback boundary. */
+    m68ki_060_host_physical_active=0;
+#if M68K_EMULATE_060_FPU
+    if(m68ki_cpu.fpu060_bus_tracking==1) {
+        int i;
+        m68ki_aerr_write_mode=mode;
+        m68ki_set_sr_noint(m68ki_cpu.mmu060_sr_save);
+        for(i=0;i<16;i++) REG_DA[i]=REG_DA_SAVE[i];
+        m68ki_060_fp_trap_fault(m68ki_cpu.fpu060_bus_logical,0,3);
+    }
+#endif
+#endif
+
+	CPU_RUN_MODE = RUN_MODE_NORMAL;
+	m68ki_aerr_address = fault_addr;
+	m68ki_aerr_write_mode = mode;
+	m68ki_aerr_fc = FLAG_S ? FUNCTION_CODE_SUPERVISOR_DATA : FUNCTION_CODE_USER_DATA;
+	if (ppc >= 0x00ff0000u)
+		m68ki_aerr_fc = FUNCTION_CODE_SUPERVISOR_PROGRAM;
+	CPU_INSTR_MODE = INSTRUCTION_NO;
+	m68ki_exception_address_error();
+	longjmp(m68ki_bus_error_jmp_buf, 1);
+}
+
+/* Pulse bus error from memory callback (68030 format-A/B when applicable). */
+void px68k_cpu_pulse_bus_error_from_mem_mode(uint32_t fault_addr, unsigned mode)
+{
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+	if (m68ki_030_physical_active) longjmp(m68ki_030_physical_trap,1);
+	if (CPU_TYPE==CPU_TYPE_030 && m68ki_030_data_active) {
+		m68ki_030_data_active=0;
+		m68ki_aerr_address=m68ki_030_data_logical;
+		m68ki_aerr_fc=m68ki_030_data_fc;
+		m68ki_aerr_write_mode=mode;
+		m68ki_cpu.mmu030_fault_size=(uint8)m68ki_030_data_size;
+		m68ki_cpu.mmu030_fault_frame=1;
+		m68ki_cpu.mmu030_fault_fetch=m68ki_cpu.mmu030_fetch_active;
+		m68ki_cpu.mmu030_fault_lrmw=m68ki_cpu.mmu030_lrmw_active;
+		m68ki_cpu.mmu030_fault_write_value=m68ki_cpu.mmu030_write_value;
+		CPU_INSTR_MODE=INSTRUCTION_YES;
+		m68ki_exception_bus_error_ex(1);
+		longjmp(m68ki_bus_error_jmp_buf,1);
+	}
+#endif
+#if M68K_EMULATE_060
+    if(m68ki_060_host_physical_active) longjmp(m68ki_060_host_physical_trap,1);
+#if M68K_EMULATE_060_FPU
+    m68ki_060_fp_host_fault(fault_addr,mode);
+#endif
+#endif
+	CPU_RUN_MODE = RUN_MODE_NORMAL;
+	m68ki_aerr_address = fault_addr;
+	m68ki_aerr_write_mode = mode;
+	m68ki_aerr_fc = FLAG_S ? FUNCTION_CODE_SUPERVISOR_DATA : FUNCTION_CODE_USER_DATA;
+	CPU_INSTR_MODE = INSTRUCTION_NO;
+	m68ki_exception_bus_error_ex(1);
+	longjmp(m68ki_bus_error_jmp_buf, 1);
+}
+
+int m68k_set_fpu_enabled(unsigned int enabled)
+{
+#if M68K_EMULATE_060_FPU
+    if(!CPU_TYPE_IS_060(CPU_TYPE)) return 0;
+    m68ki_cpu.fpu060_present=!!enabled;
+    REG_PCR=enabled ? 0x04300100u : 0x04310102u;
+    m68ki_060_fp_reset();
+    return 1;
+#else
+    return !enabled;
+#endif
 }
 
 /* Pulse the RESET line on the CPU */
 void m68k_pulse_reset(void)
 {
+#if M68K_EMULATE_060_FPU
+    memset(&m68ki_cpu.fpu060_bus_diagnostic,0,sizeof(m68ki_cpu.fpu060_bus_diagnostic));
+#endif
+	if (CPU_TYPE_IS_060(CPU_TYPE)) {
+		/* Match the fixed normal-060 profile: revision 1, FPU absent/disabled. */
+        m68ki_cpu.exception_instruction_pending = 0;
+#if M68K_EMULATE_060
+        memset(&m68ki_cpu.atc060,0,sizeof(m68ki_cpu.atc060));
+        m68ki_cpu.mmu060_frame_active=0;
+#endif
+		REG_PCR = 0x04310102u;
+#if M68K_EMULATE_060_FPU
+        if(m68ki_cpu.fpu060_present) REG_PCR=0x04300100u;
+        m68ki_060_fp_reset();
+#endif
+		REG_BUSCR = REG_CACR = REG_CAAR = REG_SFC = REG_DFC = 0;
+		REG_MMU_TC = REG_URP = REG_SRP040 = 0;
+		REG_ITT0 = REG_ITT1 = REG_DTT0 = REG_DTT1 = 0;
+		REG_FPCR = REG_FPSR = REG_FPIAR = 0;
+		m68ki_set_ccr(0);
+	}
 	/* Disable the PMMU on reset */
 	m68ki_cpu.pmmu_enabled = 0;
+	if (CPU_TYPE == CPU_TYPE_030) {
+		m68ki_cpu.mmu_tc &= 0x7fffffffu;
+		m68ki_cpu.mmu030_tt0 &= ~0x8000u;
+		m68ki_cpu.mmu030_tt1 &= ~0x8000u;
+#if defined(M68K_EXPERIMENTAL_030_WALK) && M68K_EXPERIMENTAL_030_WALK
+		m68ki_cpu.mmu030_split_meta=0;
+		m68ki_cpu.mmu030_fetch_active=m68ki_cpu.mmu030_fault_fetch=0;
+		m68ki_cpu.mmu030_lrmw_active=m68ki_cpu.mmu030_fault_lrmw=0;
+		m68ki_cpu.mmu030_resume_meta=0;
+		m68ki_cpu.mmu030_read_count=m68ki_cpu.mmu030_replay_meta=0;
+		m68ki_cpu.mmu030_replay2_meta=0;
+		m68ki_cpu.mmu030_read_run_count=m68ki_cpu.mmu030_replay_run_count=0;
+		m68ki_cpu.mmu030_journal_count=m68ki_cpu.mmu030_replay_journal_count=0;
+		m68ki_cpu.mmu030_manual_meta=0;
+		m68ki_cpu.mmu030_manual_fetch_valid=0;
+		m68ki_cpu.mmu030_restart_generation=0;
+		m68ki_cpu.mmu030_interrupt_token=0;
+		memset(m68ki_cpu.mmu030_restart_pool,0,sizeof(m68ki_cpu.mmu030_restart_pool));
+		memset(m68ki_cpu.mmu030_suspended,0,sizeof(m68ki_cpu.mmu030_suspended));
+		memset(m68ki_cpu.mmu030_deferred_trace,0,sizeof(m68ki_cpu.mmu030_deferred_trace));
+		m68ki_030_test_atc_flush();
+#endif
+	}
 
 	/* Clear all stop levels and eat up all remaining cycles */
 	CPU_STOPPED = 0;

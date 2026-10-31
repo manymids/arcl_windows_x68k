@@ -10,6 +10,9 @@ extern	uint8_t	Text_TrFlag[1024];
 
 void TVRAM_SetAllDirty(void);
 
+/* X68030: CPU access to $E00000-$E7FFFF when CRTC reg $2B plane bits are set. */
+int TVRAM_CpuBusOpen(void);
+
 void TVRAM_Init(void);
 void TVRAM_Cleanup(void);
 

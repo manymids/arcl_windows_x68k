@@ -269,6 +269,8 @@ void FASTCALL CRTC_Write(uint32_t adr, uint8_t data)
          case 0x08:
          case 0x09:
             VLINE_TOTAL = (((uint16_t)CRTC_Regs[8]<<8)+CRTC_Regs[9]) & 1023;
+            if (VLINE_TOTAL == 0)
+               VLINE_TOTAL = 567;
             HSYNC_CLK = ((CRTC_Regs[0x29]&0x10)?VSYNC_HIGH:VSYNC_NORM)/VLINE_TOTAL;
             break;
          case 0x0a:
@@ -292,6 +294,8 @@ void FASTCALL CRTC_Write(uint32_t adr, uint8_t data)
             TVRAM_SetAllDirty();
             break;
          case 0x29:
+            if (VLINE_TOTAL == 0)
+               VLINE_TOTAL = 567;
             HSYNC_CLK = ((CRTC_Regs[0x29]&0x10)?VSYNC_HIGH:VSYNC_NORM)/VLINE_TOTAL;
             TextDotY = CRTC_VEND-CRTC_VSTART;
             CRTC_ScreenChanged();

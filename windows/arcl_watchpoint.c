@@ -182,6 +182,11 @@ void arcl_watchpoint_on_write(uint32_t addr, uint8_t value)
     check_common(addr, value, 1);
 }
 
+int arcl_watchpoint_is_active(void)
+{
+    return g_watch_active_count != 0;
+}
+
 int arcl_watchpoint_poll_hit(int *out_type, uint32_t *out_pc, uint32_t *out_addr,
                               uint8_t *out_value, int *out_is_write, uint32_t *out_length)
 {

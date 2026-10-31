@@ -98,7 +98,8 @@ enum
 	M68K_CPU_TYPE_68EC040,
 	M68K_CPU_TYPE_68LC040,
 	M68K_CPU_TYPE_68040,
-	M68K_CPU_TYPE_SCC68070
+	M68K_CPU_TYPE_SCC68070,
+	M68K_CPU_TYPE_68060 /* Experimental; requires M68K_EMULATE_060. */
 };
 
 /* Registers used by m68k_get_reg() and m68k_set_reg() */
@@ -143,7 +144,9 @@ typedef enum
 	/* Convenience registers */
 	M68K_REG_PPC,		/* Previous value in the program counter */
 	M68K_REG_IR,		/* Instruction register */
-	M68K_REG_CPU_TYPE	/* Type of CPU being run */
+	M68K_REG_CPU_TYPE,
+	M68K_REG_PCR,      /* 68060 processor configuration */
+	M68K_REG_BUSCR     /* 68060 bus control */
 } m68k_register_t;
 
 /* ======================================================================== */
@@ -292,6 +295,8 @@ void m68k_set_instr_hook_callback(void  (*callback)(unsigned int pc));
  * M68K_CPU_TYPE_EC020, and M68K_CPU_TYPE_68020.
  */
 void m68k_set_cpu_type(unsigned int cpu_type);
+/* Configure the 060's physical FPU before reset. Returns 0 when unavailable. */
+int m68k_set_fpu_enabled(unsigned int enabled);
 
 /* Do whatever initialisations the core requires.  Should be called
  * at least once at init time.
@@ -366,6 +371,30 @@ void m68k_set_reg(m68k_register_t reg, unsigned int value);
 
 /* Check if an instruction is valid for the specified CPU type */
 unsigned int m68k_is_valid_instruction(unsigned int instruction, unsigned int cpu_type);
+
+/* Physical bus observations for 060 FPU fault replay protection.
+ * Host must bracket each actual physical access, including MMU table traffic.
+ * UNKNOWN is conservative. No classification callback may access guest memory.
+ * Diagnostic is latched until CPU reset; contexts preserve it and HALT. */
+#define M68K_FPU060_BUS_UNKNOWN 0u
+#define M68K_FPU060_BUS_RAM 1u
+#define M68K_FPU060_BUS_MMIO 2u
+#define M68K_FPU060_HALT_UNSAFE_REPLAY 1u
+typedef struct {
+    uint32_t reason,instruction_pc,fault_address,fslw;
+    uint32_t physical_address,physical_known,bus_kind,width,write;
+    uint32_t attempts,completed,unsafe_attempts,unsafe_completed;
+    uint32_t phase,service_sequence,fault_vector;
+} m68k_fpu060_bus_diagnostic;
+/* Optional host logger; must not execute guest code or read guest memory. */
+void m68k_set_fpu060_bus_halt_callback(void (*callback)(const m68k_fpu060_bus_diagnostic*));
+void m68k_fpu060_bus_begin(uint32_t physical,unsigned width,unsigned write,unsigned kind);
+void m68k_fpu060_bus_end(void);
+unsigned m68k_get_fpu060_bus_diagnostic(m68k_fpu060_bus_diagnostic *out);
+
+void px68k_cpu_pulse_address_error_from_mem(uint32_t fault_addr);
+void px68k_cpu_pulse_address_error_from_mem_mode(uint32_t fault_addr, unsigned mode);
+void px68k_cpu_pulse_bus_error_from_mem_mode(uint32_t fault_addr, unsigned mode);
 
 /* ======================================================================== */
 /* ============================== END OF FILE ============================= */
