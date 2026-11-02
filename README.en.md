@@ -1,4 +1,4 @@
-# px68k ARCL — Windows X68000 Emulator / MCP Server
+# X68030 Serenity — Windows Emulator / MCP Server
 
 [日本語版](README.md)
 
@@ -162,17 +162,24 @@ This project is released as **free, non-commercial open-source software (freewar
 
 ### Non-Commercial Distribution Notice
 
-In accordance with the license terms of the `fmgen` sound generator ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt)) and the original `WinX68k` emulator ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt)), **any distribution or derivative work must be distributed free of charge as freeware**, and **commercial use or integration into commercial software requires prior permission from the respective authors**. Preserve all existing copyright headers, credits, and license notices when modifying or redistributing this repository.
+In accordance with the license terms of the `fmgen` sound generator ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt)) and the original `WinX68k` emulator ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt)), **any distribution or derivative work must be distributed free of charge as freeware**, and **commercial use (such as integration into commercial software or paid distribution) is prohibited**.
+
+Furthermore, **all code and specifications newly added in this project (including the Windows frontend, MCP server, X68030 Serenity extensions, Sylvia sprite engine, and Olivia 3D engine) also follow the license terms of the original `WinX68k` and inherit the requirement that any distribution must be free of charge as freeware and must not be used commercially (such as integration into commercial software or paid distribution).**
+
+Preserve all existing copyright headers, credits, and license notices when modifying or redistributing this repository.
 
 ### Included Components and Credits
 
 This project incorporates the following open-source and freeware components, each compatible with GPL v2:
 
 - **WinX68k / Keropi** — Copyright (c) 2000-02 Kenjo ([px68k-libretro/doc/kero_src.txt](px68k-libretro/doc/kero_src.txt))
+- **xkeropi / PEACE** — Copyright (c) 2003, 2008 NONAKA Kimihiro / Copyright 2000 Masaru OKI (BSD License, [px68k-libretro/libretro/windraw.c](px68k-libretro/libretro/windraw.c), [px68k-libretro/libretro/peace.c](px68k-libretro/libretro/peace.c))
 - **px68k / px68k-libretro** — Hissorii, Awed, libretro contributors (GPL v2, [px68k-libretro/COPYING](px68k-libretro/COPYING))
 - **FM Sound Generator (fmgen)** — Copyright (C) 1998-2003 cisc ([px68k-libretro/fmgen/readme.txt](px68k-libretro/fmgen/readme.txt))
+- **Mercury-Unit V4 (MU4) Register Core (XEiJ derived)** — Copyright Makoto Kamada / XEiJ ([px68k-libretro/x68k/mercury_mu4.c](px68k-libretro/x68k/mercury_mu4.c))
 - **C68K M68000 Emulation Core** — Copyright 2003-2004 Stephane Dallongeville (GPL v2)
 - **Musashi M68000/020/030/040 Processor Emulator** — Copyright 1998-2002 Karl Stenerud (MIT License, [px68k-libretro/m68000/musashi/m68k.h](px68k-libretro/m68000/musashi/m68k.h))
+- **68060 Control-Register Overlay (Hatari cross-checked)** — Bernd Schmidt, Toni Wilen and contributors (GPL-2.0-or-later, [px68k-libretro/m68000/musashi/m68k060.h](px68k-libretro/m68000/musashi/m68k060.h))
 - **68851/68030/68040 PMMU & MB89352 SPC (MAME derived)** — R. Belmont, Nicola Salmoria and the MAME Team (BSD-3-Clause / GPL-2.0+, [px68k-libretro/m68000/musashi/m68kmmu.h](px68k-libretro/m68000/musashi/m68kmmu.h), [px68k-libretro/x68k/spc030.c](px68k-libretro/x68k/spc030.c))
 - **SoftFloat IEC/IEEE Floating-Point Arithmetic Package** — John R. Hauser / MAME adaptation (BSD-style / Public Domain, [px68k-libretro/m68000/musashi/softfloat/README.txt](px68k-libretro/m68000/musashi/softfloat/README.txt))
 - **libretro-common** — Copyright (C) 2010-2020 The RetroArch team (MIT / GPL)
