@@ -1,6 +1,8 @@
 # ハードウェアスプライト描画エンジン「Sylvia」詳細仕様書
 **Sylvia (Advanced Affine & Blending Sprite Engine) Specification**
 
+[English version](Sylvia_Sprite_Engine_Spec.en.md)
+
 - **ドキュメントバージョン**: 1.3.0 (2026-10-25)
 - **対象プラットフォーム**: X68030 Serenity (Cyclone V / DE1-SoC) および `px68k-libretro`
 - **参照元実装**: `px68k-libretro` ([native_sprite_io.c](px68k-libretro/x68k/native_sprite_io.c), [native_sprite.c](px68k-libretro/libretro/native_sprite.c), [native_sprite.h](px68k-libretro/libretro/native_sprite.h), [windraw.c](px68k-libretro/libretro/windraw.c))

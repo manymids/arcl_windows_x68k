@@ -1,6 +1,8 @@
 # ネイティブ 3D 描画エンジン「Olivia」詳細仕様書
 **Olivia (Native 3D Engine, N3D-compatible) Specification**
 
+[English version](Olivia_Polygon_Engine_Spec.en.md)
+
 - **ドキュメントバージョン**: 3.1.0 (2026-10-25)
 - **対象プラットフォーム**: X68030 Serenity (Cyclone V / DE1-SoC) および `px68k-libretro`
 - **コードネーム**: **Olivia**（スプライトエンジン Sylvia と対をなす 3D ポリゴンエンジン）

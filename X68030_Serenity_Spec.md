@@ -1,6 +1,8 @@
 # X68030 Serenity 詳細仕様書
 ## (ARM Musashi 68030 エミュレーション ＋ FPGA ビデオ/サウンド & 拡張描画エンジン)
 
+[English version](X68030_Serenity_Spec.en.md)
+
 - **プロジェクト名**: **X68030 Serenity**（セレニティ）
 - **文書バージョン**: 2.0.0 (2026-10-25)
 - **ターゲットハードウェア**: Terasic DE1-SoC (Cyclone V SX SoC **5CSEMA5F31C6**: 32,070 ALM / M10K 397 個 (3,970 Kbit) / DSP 87 個 / HPS: Cortex-A9 Dual 800MHz + DDR3 1GB / FPGA 側 SDRAM 64MB 16bit)
