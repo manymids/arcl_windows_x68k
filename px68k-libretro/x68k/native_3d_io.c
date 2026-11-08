@@ -376,7 +376,7 @@ static void cmd_draw_prims(void)
             for (k = 0; k < nv; k++) {
                 poly->v[k].x = (int16_t)g_read16(base + 8 + k * 2);
                 poly->v[k].y = (int16_t)g_read16(base + 16 + k * 2);
-                poly->v[k].z = depth;
+                poly->v[k].z = N3D_DEPTH16_TO_KEY(depth);   /* 16bit → 内部 24bit */
             }
         }
         for (k = nv; k < N3D_MAX_POLY_VERTS; k++) {

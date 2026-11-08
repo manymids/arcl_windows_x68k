@@ -327,6 +327,41 @@ void NativeSprite_DrawScaled(const NativeSprite *sprite, int x, int y,
     g_stats.pixels_drawn += clip_w * clip_h;
 }
 
+/* 変換後の 4 隅から描画範囲を求め、フレームバッファでクリップする。
+ * 端は floor / ceil で外側へ丸める (以前の (int) は 0 方向への切り捨てで、
+ * 負側の辺の画素列を落とすことがあった)。範囲内でもテクスチャ外の画素は
+ * 呼び出し側の範囲判定で描かれないので、外側へ広げても結果は変わらない。
+ * 空なら *min_x > *max_x になる。 */
+static void sprite_bbox(const NativeSprite *sprite, int x, int y,
+                        int center_x, int center_y,
+                        float m00, float m01, float m10, float m11,
+                        int *min_x, int *min_y, int *max_x, int *max_y)
+{
+    float fx0 = 0.0f, fy0 = 0.0f, fx1 = 0.0f, fy1 = 0.0f;
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        float px = (float)(((i & 1) ? sprite->width : 0) - center_x);
+        float py = (float)(((i & 2) ? sprite->height : 0) - center_y);
+        float cx = px * m00 + py * m01;
+        float cy = px * m10 + py * m11;
+        if (i == 0 || cx < fx0) fx0 = cx;
+        if (i == 0 || cx > fx1) fx1 = cx;
+        if (i == 0 || cy < fy0) fy0 = cy;
+        if (i == 0 || cy > fy1) fy1 = cy;
+    }
+
+    *min_x = (int)floorf(fx0) + center_x + x;
+    *max_x = (int)ceilf(fx1) + center_x + x;
+    *min_y = (int)floorf(fy0) + center_y + y;
+    *max_y = (int)ceilf(fy1) + center_y + y;
+
+    if (*min_x < 0) *min_x = 0;
+    if (*min_y < 0) *min_y = 0;
+    if (*max_x >= g_framebuffer.width)  *max_x = g_framebuffer.width - 1;
+    if (*max_y >= g_framebuffer.height) *max_y = g_framebuffer.height - 1;
+}
+
 /* 回転描画 */
 void NativeSprite_DrawRotated(const NativeSprite *sprite, int x, int y, 
                              float angle, int center_x, int center_y)
@@ -337,24 +372,10 @@ void NativeSprite_DrawRotated(const NativeSprite *sprite, int x, int y,
     float cos_a = cosf(angle);
     float sin_a = sinf(angle);
     
-    /* 回転後のバウンディングボックスを計算 */
-    int corners[4][2];
-    int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
-    
-    for (int i = 0; i < 4; i++) {
-        int px = (i & 1) ? sprite->width : 0;
-        int py = (i & 2) ? sprite->height : 0;
-        px -= center_x;
-        py -= center_y;
-        
-        corners[i][0] = (int)(px * cos_a - py * sin_a) + center_x + x;
-        corners[i][1] = (int)(px * sin_a + py * cos_a) + center_y + y;
-        
-        if (i == 0 || corners[i][0] < min_x) min_x = corners[i][0];
-        if (i == 0 || corners[i][0] > max_x) max_x = corners[i][0];
-        if (i == 0 || corners[i][1] < min_y) min_y = corners[i][1];
-        if (i == 0 || corners[i][1] > max_y) max_y = corners[i][1];
-    }
+    /* 回転後のバウンディングボックスを計算 (NativeSprite_Draw と同じ規則) */
+    int min_x, min_y, max_x, max_y;
+    sprite_bbox(sprite, x, y, center_x, center_y, cos_a, -sin_a, sin_a, cos_a,
+                &min_x, &min_y, &max_x, &max_y);
     
     /* クリッピング */
     if (min_x < 0) min_x = 0;
@@ -376,8 +397,8 @@ void NativeSprite_DrawRotated(const NativeSprite *sprite, int x, int y,
             int px = dx - x - center_x;
             int py = dy - y - center_y;
             
-            int src_x = (int)(px * cos_a + py * sin_a) + center_x;
-            int src_y = (int)(-px * sin_a + py * cos_a) + center_y;
+            int src_x = (int)floorf(px * cos_a + py * sin_a) + center_x;
+            int src_y = (int)floorf(-px * sin_a + py * cos_a) + center_y;
             
             if (src_x >= 0 && src_x < sprite->width &&
                 src_y >= 0 && src_y < sprite->height) {
@@ -410,6 +431,11 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
     bool flip_x = params->flip_x;
     bool flip_y = params->flip_y;
     int alpha = (params->alpha >= 0 && params->alpha <= 255) ? params->alpha : 255;
+    int blend_mode = (params->blend_mode >= 0 && params->blend_mode <= 3) ? params->blend_mode : 0;
+
+    /* α = 0 は完全に透明 (背景のまま)。全画素を計算して捨てるだけなので描かない。 */
+    if (alpha <= 0)
+        return;
     
     /* 描画原点の定義（全経路で共通）:
      *   ビットマップ上の (center_x, center_y) が画面の (x + center_x, y + center_y) に来る。
@@ -419,10 +445,13 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
     int fast_x = x + center_x - (int)(center_x * scale_x);
     int fast_y = y + center_y - (int)(center_y * scale_y);
 
-    /* 回転・反転・半透明・色調整・合成なしなら高速パスに落とせる。
-     * blend_mode を条件に含めないと加算合成が黙って無視される。 */
+    /* 回転・反転・半透明・合成なしなら高速パスに落とせる。
+     * blend_mode を条件に含めないと加算合成が黙って無視される。
+     * COLOR_MOD は未実装 (色を変えない) なので経路の選択には使わない。
+     * 以前は COLOR_MOD != 0xFFFF (リセット値 0 を含む) で、見た目は同じなのに
+     * すべて画素ごとに浮動小数を計算する Full 経路に入っていた。 */
     int simple = (angle == 0.0f && !flip_x && !flip_y && alpha == 255 &&
-                  params->color_mod == 0xFFFF && params->blend_mode == 0);
+                  blend_mode == 0);
 
     if (simple && scale_x == 1.0f && scale_y == 1.0f) {
         NativeSprite_DrawFast(sprite, fast_x, fast_y);
@@ -453,23 +482,9 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
     float m11 = cos_a * fsy;
     
     /* バウンディングボックス計算 */
-    int corners[4][2];
-    int min_x = 0, min_y = 0, max_x = 0, max_y = 0;
-    
-    for (int i = 0; i < 4; i++) {
-        int px = (i & 1) ? sprite->width : 0;
-        int py = (i & 2) ? sprite->height : 0;
-        px -= center_x;
-        py -= center_y;
-        
-        corners[i][0] = (int)(px * m00 + py * m01) + center_x + x;
-        corners[i][1] = (int)(px * m10 + py * m11) + center_y + y;
-        
-        if (i == 0 || corners[i][0] < min_x) min_x = corners[i][0];
-        if (i == 0 || corners[i][0] > max_x) max_x = corners[i][0];
-        if (i == 0 || corners[i][1] < min_y) min_y = corners[i][1];
-        if (i == 0 || corners[i][1] > max_y) max_y = corners[i][1];
-    }
+    int min_x, min_y, max_x, max_y;
+    sprite_bbox(sprite, x, y, center_x, center_y, m00, m01, m10, m11,
+                &min_x, &min_y, &max_x, &max_y);
     
     /* クリッピング */
     if (min_x < 0) min_x = 0;
@@ -481,9 +496,11 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
         return;
     touch_rows(min_y, max_y + 1);
     
-    /* 逆変換行列 */
+    /* 逆変換行列。det = ±Sx·Sy (> 0 の倍率どうしの積) なので 0 にはならないが、
+     * 念のため 0 と非有限だけ弾く。以前は |det| < 1e-4 で弾いていたため、
+     * X/Y とも倍率 0x0002 以下のとき Full 経路だけ何も描かれなかった。 */
     float det = m00 * m11 - m01 * m10;
-    if (fabsf(det) < 0.0001f)
+    if (det == 0.0f || !isfinite(det))
         return; /* 特異行列 */
     
     float inv_m00 = m11 / det;
@@ -504,22 +521,17 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
             float src_x_f = px * inv_m00 + py * inv_m01 + center_x;
             float src_y_f = px * inv_m10 + py * inv_m11 + center_y;
             
-            int src_x = (int)src_x_f;
-            int src_y = (int)src_y_f;
+            /* 0 方向への切り捨てではなく floor。(int) だと -1 < u < 0 も列 0 に
+             * なり、テクスチャの左端・上端だけ 1 テクセル太って見える。 */
+            int src_x = (int)floorf(src_x_f);
+            int src_y = (int)floorf(src_y_f);
             
             if (src_x >= 0 && src_x < sprite->width &&
                 src_y >= 0 && src_y < sprite->height) {
                 uint16_t pixel = sprite->pixels[src_y * sprite->width + src_x];
                 
                 if (pixel != sprite->transparent) {
-                    /* 色調整 */
-                    if (params->color_mod != 0xFFFF) {
-                        /* 簡易的な色調整（必要に応じて拡張） */
-                        pixel = pixel; /* TODO: 色調整実装 */
-                    }
-                    
-                    /* 合成モードとアルファブレンディング */
-                    int blend_mode = (params->blend_mode >= 0 && params->blend_mode <= 3) ? params->blend_mode : 0;
+                    /* 合成モードとアルファブレンディング (COLOR_MOD は未実装) */
                     if (alpha < 255 || blend_mode != 0) {
                         pixel = blend_color_mode(pixel, dst[dx - min_x], alpha, blend_mode);
                     }

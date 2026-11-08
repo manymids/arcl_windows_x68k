@@ -471,7 +471,7 @@ void WinDraw_DrawLine(void)
 		{
 			if ( (VCReg2[0]&0x10)&&(VCReg2[1]&1) )
 			{
-				Grp_DrawLine4SP((VCReg1[1]   )&3/*, 1*/);			/* ȾƩ���β����� */
+				Grp_DrawLine4SP((VCReg1[1]   )&3/*, 1*/);			/* 半透明の下準備 */
 				pron = tron = 1;
 			}
 			opaq = 1;
@@ -509,11 +509,11 @@ void WinDraw_DrawLine(void)
 	case 1:	
 	case 2:	
 		opaq = 1; /* 256 colors */
-		if ( (VCReg1[1]&3) <= ((VCReg1[1]>>4)&3) ) /* Ʊ���ͤλ��ϡ�GRP0��ͥ��ʥɥ饹�ԡ� */
+		if ( (VCReg1[1]&3) <= ((VCReg1[1]>>4)&3) ) /* 同じ値の時は、GRP0が優先（ドラスピ） */
 		{
 			if ( (VCReg2[0]&0x10)&&(VCReg2[1]&1) )
 			{
-				Grp_DrawLine8SP(0); /* ȾƩ���β����� */
+				Grp_DrawLine8SP(0); /* 半透明の下準備 */
 				tron = pron = 1;
 			}
 			if (VCReg2[1]&4)
@@ -540,7 +540,7 @@ void WinDraw_DrawLine(void)
 		{
 			if ( (VCReg2[0]&0x10)&&(VCReg2[1]&1) )
 			{
-				Grp_DrawLine8SP(1); /* ȾƩ���β����� */
+				Grp_DrawLine8SP(1); /* 半透明の下準備 */
 				tron = pron = 1;
 			}
 			if (VCReg2[1]&4)
@@ -584,7 +584,7 @@ void WinDraw_DrawLine(void)
 
 
 	if ( ((VCReg1[0]&0x30)>>2) < (VCReg1[0]&0x0c) )
-	{						/* BG�������� */
+	{						/* BGの方が上 */
 		if ((VCReg2[1]&0x20)&&(Debug_Text))
 		{
 			Text_DrawLine(1);
@@ -607,7 +607,7 @@ void WinDraw_DrawLine(void)
 		}
 	}
 	else
-	{						/* Text�������� */
+	{						/* Textの方が上 */
 		if ((VCReg2[1]&0x40)&&(BG_Regs[8]&2)&&(!(BG_Regs[0x11]&2))&&(Debug_Sp))
 		{
 			int s1, s2;
@@ -628,7 +628,7 @@ void WinDraw_DrawLine(void)
 				int i;
 				for (i = 16; i < TextDotX + 16; ++i)
 					BG_LineBuf[i] = TextPal[0];
-			} else {		/* 20010120 �����ῧ�� */
+			} else {		/* 20010120 （琥珀色） */
 				memset(&BG_LineBuf[16], 0, TextDotX * 2);
 			}
 			memset(Text_TrFlag, 0, TextDotX+16);
@@ -644,12 +644,12 @@ void WinDraw_DrawLine(void)
 
 	opaq = 1;
 
-	/* Pri = 2 or 3�ʺǲ��̡ˤ����ꤵ��Ƥ�����̤�ɽ��
-	 * �ץ饤����ƥ���Ʊ�����ϡ�GRP<SP<TEXT���ʥɥ饹�ԡ�������YsIII����
+	/* Pri = 2 or 3（最下位）に設定されている画面を表示
+	 * プライオリティが同じ場合は、GRP<SP<TEXT？（ドラスピ、桃伝、YsIII等）
 
-	 * Grp���Text����ˤ������Text�Ȥ�ȾƩ����Ԥ��ȡ�SP�Υץ饤����ƥ���
-	 * Text�˰��������롩�ʤĤޤꡢGrp��겼�ˤ��äƤ�SP��ɽ������롩��
-	 * KnightArms�Ȥ��򸫤�ȡ�ȾƩ���Υ١����ץ졼��ϰ��־�ˤʤ�ߤ����ġ�
+	 * GrpよりTextが上にある場合にTextとの半透明を行うと、SPのプライオリティも
+	 * Textに引きずられる？（つまり、Grpより下にあってもSPが表示される？）
+	 * KnightArmsとかを見ると、半透明のベースプレーンは一番上になるみたい…。
 	 */
 
 	if ( (VCReg1[0]&0x02) )
@@ -693,7 +693,7 @@ void WinDraw_DrawLine(void)
 		tdrawed = 1;
 	}
 
-	/* Pri = 1��2���ܡˤ����ꤵ��Ƥ�����̤�ɽ�� */
+	/* Pri = 1（2番目）に設定されている画面を表示 */
 	if ( ((VCReg1[0]&0x03)==0x01)&&(gon) )
 	{
 		WinDraw_DrawGrpLine(opaq);
@@ -746,7 +746,7 @@ void WinDraw_DrawLine(void)
 		tdrawed = 1;
 	}
 
-	/* Pri = 0�ʺ�ͥ��ˤ����ꤵ��Ƥ�����̤�ɽ�� */
+	/* Pri = 0（最優先）に設定されている画面を表示 */
 	if ( (!(VCReg1[0]&0x03))&&(gon) )
 	{
 		WinDraw_DrawGrpLine(opaq);
@@ -780,13 +780,13 @@ void WinDraw_DrawLine(void)
 		opaq = 0;
 	}
 
-	/* �ü�ץ饤����ƥ����Υ���ե��å� */
-	if ( ((VCReg2[0]&0x5c)==0x14)&&(pron) )	/* �ü�Pri���ϡ��оݥץ졼��ӥåȤϰ�̣��̵���餷���ʤĤ���ӡ��� */
+	/* 特殊プライオリティ時のグラフィック */
+	if ( ((VCReg2[0]&0x5c)==0x14)&&(pron) )	/* 特殊Pri時は、対象プレーンビットは意味が無いらしい（ついんびー） */
 	{
 		WinDraw_DrawPriLine();
 	}
-	else if ( ((VCReg2[0]&0x5d)==0x1c)&&(tron) )	/* ȾƩ���������Ƥ�Ʃ���ʥɥåȤ�ϡ��ե��顼������ */
-	{						/* ��AQUALES�� */
+	else if ( ((VCReg2[0]&0x5d)==0x1c)&&(tron) )	/* 半透明時に全てが透明なドットをハーフカラーで埋める */
+	{						/* （AQUALES） */
 #define _DL_SUB(SUFFIX)                                    \
 	{                                                      \
 		w = Grp_LineBufSP[i];                              \
@@ -808,7 +808,7 @@ void WinDraw_DrawLine(void)
 	}
 }
 
-/********** menu ��Ϣ�롼���� **********/
+/********** menu 関連ルーチン **********/
 
 struct _px68k_menu
 {
@@ -821,7 +821,7 @@ struct _px68k_menu
 	int mfs;      /* menu font size; */
 } p6m;
 
-/* sjis��jis�������Ѵ� */
+/* sjis→jisコード変換 */
 static uint16_t sjis2jis(uint16_t w)
 {
 	uint8_t wh = w / 256;
@@ -842,8 +842,8 @@ static uint16_t sjis2jis(uint16_t w)
 	return (wh * 256 + wl);
 }
 
-/* JIS�����ɤ���0 origin��index���Ѵ����� */
-/* ������0x2921-0x2f7e��X68K��ROM��ˤʤ��Τ����Ф� */
+/* JISコードから0 originのindexに変換する */
+/* ただし0x2921-0x2f7eはX68KのROM上にないので飛ばす */
 static uint16_t jis2idx(uint16_t jc)
 {
 	if (jc >= 0x3000)
@@ -859,8 +859,8 @@ static uint16_t jis2idx(uint16_t jc)
 #define MENU_WIDTH 800
 
 /* fs : font size : 16 or 24
- * Ⱦ��ʸ���ξ���16bit�ξ��8bit�˥ǡ���������Ƥ�������
- * (Ⱦ��or���Ѥ�Ƚ�Ǥ��Ǥ���褦��)
+ * 半角文字の場合は16bitの上位8bitにデータを入れておくこと
+ * (半角or全角の判断ができるように)
  */
 static uint32_t get_font_addr(uint16_t sjis, int fs)
 {
@@ -868,7 +868,7 @@ static uint32_t get_font_addr(uint16_t sjis, int fs)
 	uint8_t jhi;
 	int fsb; /* file size in bytes */
 
-	/* Ⱦ��ʸ�� */
+	/* 半角文字 */
 	if (isHankaku(sjis >> 8)) {
 		switch (fs) {
 		case 8:
@@ -882,7 +882,7 @@ static uint32_t get_font_addr(uint16_t sjis, int fs)
 		}
 	}
 
-	/* ����ʸ�� */
+	/* 全角文字 */
 	if (fs == 16)
 		fsb = 2 * 16;
 	else if (fs == 24)
@@ -894,19 +894,19 @@ static uint32_t get_font_addr(uint16_t sjis, int fs)
 	j_idx = (uint32_t)jis2idx(jis);
 	jhi   = (uint8_t)(jis >> 8);
 
-	/* ����� */
+	/* 非漢字 */
 	if (jhi >= 0x21 && jhi <= 0x28)
 		return  ((fs == 16)? 0x0 : 0x40000) + j_idx * fsb;
-	/* �����/������ */
+	/* 第一水準/第二水準 */
 	else if (jhi >= 0x30 && jhi <= 0x74)
 		return  ((fs == 16)? 0x5e00 : 0x4d380) + j_idx * fsb;
-	/* �����ˤ��뤳�ȤϤʤ��Ϥ� */
+	/* ここにくることはないはず */
 	return -1;
 }
 
 /* RGB565 */
 
-/* ����饯��ʸ���κ�ɸ (������1��ɸ��Ⱦ��ʸ�����ˤʤ�) */
+/* キャラクタ文字の座標 (横軸は1座標が半角文字幅になる) */
 static void set_mlocateC(int x, int y)
 {
 	p6m.ml_x = x * p6m.mfs / 2, p6m.ml_y = y * p6m.mfs;
@@ -918,9 +918,9 @@ static uint16_t *get_ml_ptr(void)
 	return p6m.mlp;
 }
 
-/* ��Ⱦ��ʸ���ξ���16bit�ξ��8bit�˥ǡ���������Ƥ�������
- *   (Ⱦ��or���Ѥ�Ƚ�Ǥ��Ǥ���褦��)
- * ��ɽ������ʬcursor����˰�ư����
+/* ・半角文字の場合は16bitの上位8bitにデータを入れておくこと
+ *   (半角or全角の判断ができるように)
+ * ・表示した分cursorは先に移動する
  */
 static void draw_char(uint16_t sjis)
 {
@@ -934,7 +934,7 @@ static void draw_char(uint16_t sjis)
 	if (f < 0)
 		return;
 
-	/* h=8��Ⱦ�ѤΤ� */
+	/* h=8は半角のみ */
 	w = (h == 8)? 8 : (isHankaku(sjis >> 8)? h / 2 : h);
 
 	for (i = 0; i < h; i++) {
@@ -966,8 +966,8 @@ static void draw_str(char *cp)
 
 	for (i = 0; i < len; i++) {
 		if (isHankaku(*s)) {
-			/* �ǽ��8bit��Ⱦ���Ѥ�Ƚ�Ǥ���Τ�Ⱦ�Ѥξ���
-			 * ���餫����8bit�����եȤ��Ƥ��� */
+			/* 最初の8bitで半全角を判断するので半角の場合は
+			 * あらかじめ8bit左シフトしておく */
 			draw_char((uint16_t)*s << 8);
 			s++;
 		} else {
@@ -976,7 +976,7 @@ static void draw_str(char *cp)
 			s += 2;
 			i++;
 		}
-		/* 8x8����(���եȥ����ܡ��ɤ�FUNC������ʸ������̤��) */
+		/* 8x8描画(ソフトキーボードのFUNCキーは文字幅を縮める) */
 		if (p6m.mfs == 8) {
 			p6m.ml_x -= 3;
 		}
@@ -1009,7 +1009,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 	p6m.sbp     = menu_buffer;
 	p6m.mfs     = Config.MenuFontSize ? 24 : 16;
 
-	/* �����ȥ� */
+	/* タイトル */
 	p6m.mcolor  = 0x07ff; /* cyan */
 	set_mlocateC(0, 0);
 	draw_str(twaku_str);
@@ -1025,9 +1025,9 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 	draw_str(tmp);
 
 	
-	p6m.mcolor  = 0xffff; /* ������ */
+	p6m.mcolor  = 0xffff; /* 真ん中 */
 
-	/* �������� */
+	/* 真ん中枠 */
 	p6m.mcolor  = 0xffe0; /* yellow */
 	set_mlocateC(1, 4);
 	draw_str(waku_str);
@@ -1039,7 +1039,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 	set_mlocateC(1, 10);
 	draw_str(waku3_str);
 
-	/* �����ƥ�/������� */
+	/* アイテム/キーワード */
 	p6m.mcolor = 0xffff;
 	for (i = 0; i < 5; i++)
 	{
@@ -1057,7 +1057,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 		draw_str(menu_item_key[i + mkey_pos]);
 	}
 
-	/* �����ƥ�/������ */
+	/* アイテム/現在値 */
 	p6m.mcolor  = 0xffff;
 	p6m.mbcolor = 0x0;
 	for (i = 0; i < 5; i++)
@@ -1089,7 +1089,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 				draw_str(" -- no disk --");
 			else
 			{
-				/* ��Ƭ�Υ����ȥǥ��쥯�ȥ�̾��ɽ�����ʤ� */
+				/* 先頭のカレントディレクトリ名を表示しない */
 				char ptr[PATH_MAX];
 				if (!strncmp(cur_dir_str, p, cur_dir_slen))
 					strncpy(ptr, p + cur_dir_slen, sizeof(ptr));
@@ -1103,7 +1103,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 		}
 	}
 
-	/* ���� */
+	/* 下枠 */
 	p6m.mcolor  = 0x07ff; /* cyan */
 	p6m.mbcolor = 0x0;
 	set_mlocateC(0, 11);
@@ -1113,7 +1113,7 @@ void WinDraw_DrawMenu(int menu_state, int mkey_pos, int mkey_y, int *mval_y)
 	set_mlocateC(0, 13);
 	draw_str(swaku3_str);
 
-	/* ����ץ���� */
+	/* キャプション */
 	p6m.mcolor  = 0xffff;
 	p6m.mbcolor = 0x0;
 	set_mlocateC(2, 12);

@@ -206,7 +206,7 @@ px68k ではエミュレータのフレーム描画末尾 (`WinDraw_Draw()`) で
 
 ```mermaid
 flowchart TD
-    Start["描画リクエスト"] --> C1{"回転 0・反転なし・alpha 255・COLOR_MOD 0xFFFF・BLEND 0 ?"}
+    Start["描画リクエスト"] --> C1{"回転 0・反転なし・alpha 255・BLEND 0 ?"}
     C1 -- Yes --> C2{"等倍 (Scale == 1.0) ?"}
     C2 -- Yes --> Fast["Fast パス: 等倍矩形コピー + カラーキー"]
     C2 -- No --> Scaled["Scaled パス: X/Y 独立 DDA 拡縮 + カラーキー"]
@@ -215,7 +215,8 @@ flowchart TD
 
 - Fast/Scaled パスの左上位置は `fast_x = X_POS + CENTER_X - (int)(CENTER_X × ScaleX)` (Y も同様) です。等倍なら `X_POS` そのものです。
 - Scaled パスのテクスチャ増分は `(width << 16) / dst_width` (`dst_width = (int)(width × ScaleX)`) です。
-- `COLOR_MOD` が `0xFFFF` 以外 (リセット値 0 を含む) だと Full パスに入りますが、色は変化しません。ハードウェアはパス選択条件も px68k と同一にします (サンプリング位置の丸めが Fast/Scaled と Full でわずかに異なるため)。
+- `COLOR_MOD` は未実装 (色は変化しない) なので、パスの選択には使いません。以前は `0xFFFF` 以外 (リセット値 0 を含む) だと見た目は同じまま Full パスに入っていました。ハードウェアもパス選択条件を px68k と同一にします (サンプリング位置の丸めが Fast/Scaled と Full でわずかに異なるため)。
+- `ALPHA = 0` のスプライトは描画しません (完全透明。背景のまま)。
 
 ### 3.2 逆アフィン変換と DDA
 
@@ -234,8 +235,9 @@ $$M^{-1} = \begin{pmatrix} A & B \\ C & D \end{pmatrix} = \begin{pmatrix} \frac{
 $$U = A \cdot (X_{scr} - X_{pos} - C_x) + B \cdot (Y_{scr} - Y_{pos} - C_y) + C_x$$
 $$V = C \cdot (X_{scr} - X_{pos} - C_x) + D \cdot (Y_{scr} - Y_{pos} - C_y) + C_y$$
 
-- **描画範囲**: テクスチャ 4 隅を $M$ で変換したバウンディングボックス (各座標は `(int)` 切り捨て、max を含む) を画面でクリップした矩形。範囲内で $(U, V)$ がテクスチャ外のピクセルは描画しません。
-- **丸め規則**: $(U, V)$ の整数化は **0 方向への切り捨て** (C の `(int)` キャスト) です。`floor` ではないため、$-1 < U < 0$ も列 0 になります。ピクセル一致を目指す場合はこの規則を再現します。
+- **描画範囲**: テクスチャ 4 隅を $M$ で変換したバウンディングボックス (最小側は `floor`、最大側は `ceil` で外側へ丸め、max を含む) を画面でクリップした矩形。範囲内で $(U, V)$ がテクスチャ外のピクセルは描画しません。
+- **丸め規則**: $(U, V)$ の整数化は **`floor`** です ($-1 < U < 0$ はテクスチャ外)。以前の実装は 0 方向への切り捨て (C の `(int)`) だったため、テクスチャの左端・上端だけ 1 テクセル太って見えていました。サンプリング位置は画素の左上 (整数座標) で、Fast パスと一致します。
+- 逆行列は $\det M = 0$ (または非有限) のときだけ描画しません (倍率は 1/256 以上なので通常は起きない)。
 - **DDA**: X 方向に 1 進むごとに $U \mathrel{+}= A,\ V \mathrel{+}= C$。各ライン先頭値は $U_0 + B \cdot row$ を 1 回の乗算で求め、DDA の誤差蓄積を 1 ライン内 (最大 768 ステップ) に限定します。固定小数点は符号付き 16.16 形式 (誤差は 768 ステップで約 0.006 テクセル)。
 
 > [!TIP] **行列計算は ARM 側で行う**
@@ -396,7 +398,7 @@ void sylvia_draw_sprite(int id, int w, int h, int center_x_scr, int center_y_scr
     SYLVIA_REG_U16(0x00E) = (uint16_t)half_w;
     SYLVIA_REG_U16(0x010) = (uint16_t)half_h;
     SYLVIA_REG_U8(0x014)  = (uint8_t)alpha;         /* リセット値 0 = 非表示なので必ず設定 */
-    SYLVIA_REG_U16(0x016) = 0xFFFF;                 /* COLOR_MOD: Fast/Scaled パスを有効にする */
+    SYLVIA_REG_U16(0x016) = 0xFFFF;                 /* COLOR_MOD: 予約 (未実装)。0xFFFF を推奨 */
     SYLVIA_REG_U16(0x024) = (uint16_t)z_order;
     SYLVIA_REG_U8(0x028)  = 0;                      /* LAYER_PRI: 予約 */
     SYLVIA_REG_U8(0x02A)  = (uint8_t)blend_mode;

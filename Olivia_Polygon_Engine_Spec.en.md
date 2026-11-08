@@ -179,7 +179,7 @@ The TRS matrix of §7.2 is built on the fly for each item (matrix slots are not 
 | +2 | u16 | `color` | RGB565 | [io:356] |
 | +4 | u8 | `flags` | bit1 additive / bit2 wireframe (internal flags bit4 no-Z-test / bit5 no-Z-write also pass through as-is) | [io:346] [h:27-30] |
 | +5 | u8 | `alpha` | 0–255 (0 means not drawn) | [io:347] [r:264-266] |
-| +6 | u16 | `z` | Depth key. **0 = no Z-test** (HUD/starfield); 1–65535, larger is closer. The same value is used for all vertices | [io:360-372] [g:119-120] |
+| +6 | u16 | `z` | Depth key. **0 = no Z-test** (HUD/starfield); 1–65535, larger is closer. The same value is used for all vertices. Widened to the internal 24-bit key as `(z << 8) \| (z >> 8)` | [io:360-372] [g:119-120] |
 | +8 | i16 × 4 | `x[4]` | Screen coordinates (integer) | [io:368] |
 | +16 | i16 × 4 | `y[4]` | Screen coordinates (integer) | [io:369] |
 
@@ -187,7 +187,7 @@ No lighting, fog, or culling applies. These are enqueued as-is. [io:354-377]
 
 ### 5.4 Point-list transform (XFORM_POINTS)
 
-- Input (12 B): `x, y, z` (i32, world-space Q16.16). Output (6 B): `sx, sy` (i16), `depth` (u16, 0 = in front of the near plane and not visible). [io:129-130] [g:398-405]
+- Input (12 B): `x, y, z` (i32, world-space Q16.16). Output (6 B): `sx, sy` (i16), `depth` (u16, 0 = in front of the near plane and not visible). This is the upper 16 bits of the internal 24-bit depth key; visible points are at least 1. [io:129-130] [g:398-405]
 - Up to 2048 points. [io:131, 666]
 - Transformed using the current view matrix and the projection from §7.4. Screen coordinates are clamped to ±16000 (saturating at the very edge of int16 would flip the sign if the caller adds 1). [r:957-1000] [h:117-119]
 
@@ -225,17 +225,17 @@ The rotation and translation parts of matrices use Q16.16; model vertices are in
 
 ### 7.4 Projection and the depth key
 - The model-view matrix (= view matrix ∘ model matrix) is built on the fly for each draw call. [r:805-817]
-- Projection: `sx = cx + cam.x × dist / (cam.z × 256)` (Y likewise). Integer division (truncating toward zero). [r:677-682]
-- Depth key: `65535 × near / cam.z` (minimum 1). 65535 if `cam.z ≦ near`. **Larger values are closer**. Since 1/z is linear in screen space, it can be interpolated directly. [r:667-675] [h:32-34]
+- Projection: `sx = cx + cam.x × dist / (cam.z × 256)` (Y likewise). 64-bit integer division (truncating toward zero); the result saturates at ±2^20 pixels (so an extremely small NEAR cannot make it wrap around). [r:677-682]
+- Depth key: `(2^24 − 1) × near / cam.z` (24-bit, minimum 1). `2^24 − 1` if `cam.z ≦ near`. **Larger values are closer**. With the former 16-bit key and near = 1.0, depths beyond a few hundred units had only tens of distinct levels, causing Z-fighting in the distance. Since 1/z is linear in screen space, it can be interpolated directly. [r:667-675] [h:32-34]
 
 ### 7.5 Clipping and culling
 - Vertices with `cam.z < near` are treated as not visible. A face is discarded if none of its vertices are visible, and clipped against a single near plane (Sutherland–Hodgman) if only some are visible. If the clipped result has fewer than 3 vertices, it is discarded. [r:819-877] [r:702-734]
-- **Back-face culling**: the signed area `area2` is computed from the first 3 vertices after projection. `area2 = 0` is discarded. If the draw is not wireframe, the model is not double-sided (`flags` bit0), and `area2 > 0`, the face is discarded. On screen (Y pointing down), **a counter-clockwise face is front-facing**. Normals are not used. [r:892-899]
+- **Back-face culling**: the signed area `area2` is computed from all vertices after projection (shoelace formula, so a quad whose first 3 vertices are collinear is handled correctly). `area2 = 0` is discarded. If the draw is not wireframe, the model is not double-sided (`flags` bit0), and `area2 > 0`, the face is discarded. On screen (Y pointing down), **a counter-clockwise face is front-facing**. Normals are not used. [r:892-899]
 - There is no view-frustum culling (`radius` is unused). Off-screen portions are clipped by the draw rectangle at rasterization time. [r:790-955]
 
 ### 7.6 Lighting (per-face flat shading)
 - Emissive faces (`fflags` bit0) have brightness 255. [r:904-905]
-- Otherwise: a normal is built from the cross product of camera-space vertices 0–2 (the model's own normal is not used), oriented toward the visible side: it is flipped if its dot product with the vector from the camera (origin) to vertex 0 is positive (the sign of `nz` is not used, because under perspective a front-facing face near the screen edge can still have `nz > 0`). `d = −(n · L)` is clamped to ≥ 0, and `brightness = ambient + (255 − ambient) × d` (capped at 255). Computed in double-precision floating point. [r:906-928]
+- Otherwise: a normal is built from all camera-space vertices with Newell's method (the model's own normal is not used), oriented toward the visible side: it is flipped if its dot product with the vector from the camera (origin) to vertex 0 is positive (the sign of `nz` is not used, because under perspective a front-facing face near the screen edge can still have `nz > 0`). `d = −(n · L)` is clamped to ≥ 0, and `brightness = ambient + (255 − ambient) × d` (capped at 255). Computed in double-precision floating point. [r:906-928]
 - Color: the face color is used when `COLOR_MOD = 0xFFFF`; otherwise the `COLOR_MOD` color is used. Each R/G/B component is then multiplied by `brightness / 255`. [r:930-932, 685-691]
 
 ### 7.7 Fog (per face)
@@ -250,17 +250,18 @@ A polygon's flags = common parameters / item flags | face-additive | face-wirefr
 - The draw rectangle is clamped to lie within the frame buffer. Not a single pixel is written outside this rectangle. [r:103-117] [h:57-58]
 - Clearing fills the draw rectangle with the clear color, and, if Z is enabled, sets the Z-buffer over the same range to 0 (furthest).
 - Even in a frame without CLEAR, if Z is enabled the Z-buffer of the draw rectangle is set to 0 before drawing (the color is not filled). Otherwise depths left from the previous frame would make objects that moved further away, and redraws of an already presented frame, fail the Z test. [r:119-139]
-- The Z-buffer is a fixed 800×600 allocation of 16-bit values (the row stride is also fixed at 800). [r:25-30]
+- The Z-buffer holds 24-bit depth keys in 32-bit entries, a fixed 800×600 allocation (the row stride is also fixed at 800). [r:25-30]
 
 ### 8.2 Polygon fill
 - Not drawn if α ≦ 0. If the wireframe flag is set, a closed line connecting the vertices in order is drawn instead (§8.4). [r:263-277]
 - **Vertical direction**: the **half-open interval** `[ymin, ymax)` from the vertices' minimum Y to maximum Y is clipped to the draw rectangle and processed for each integer Y. [r:282-293]
-- **Edge intersections**: for each edge, an intersection is computed only when `y` falls within `[min(ya,yb), max(ya,yb))` (so a shared vertex is not counted twice). `x = ax + (bx − ax) × (y − ya) / (yb − ya)` (64-bit integer division, truncating toward zero). The depth key is interpolated with the same formula. The leftmost and rightmost intersections are taken. [r:297-316]
-- **Horizontal direction**: the span `[xl, xr + 1)` is filled (inclusive of the pixel at the rightmost intersection). There is no sub-pixel precision or top-left rule; vertex coordinates are integers. [r:320] [h:36-39]
+- **Fill rule**: a pixel is filled when its center `(x + 0.5, y + 0.5)` is inside the polygon; points on the left/top edges are inside, points on the right/bottom edges are not. A pixel on an edge shared by two adjacent polygons is filled by exactly one of them, so translucent/additive polygons are not blended twice there. Vertex coordinates are integers, saturated to ±2^20 before drawing.
+- **Edge intersections**: for each edge, an intersection is computed only when `y` falls within `[min(ya,yb), max(ya,yb))` (so a shared vertex is not counted twice). Edges are always evaluated from the upper vertex (`ya < yb`), so a neighbor holding the same edge in the opposite direction gets an identical intersection. `x = ax + (bx − ax) × (2(y − ya) + 1) / (2(yb − ya))` is computed in 16.16 (64-bit integer division, truncating toward zero). The depth key is interpolated with the same formula. The leftmost and rightmost intersections are taken. [r:297-316]
+- **Horizontal direction**: the pixels whose center `x + 0.5` lies in `[xl, xr)` are filled, i.e. `ceil(xl − 0.5)` to `ceil(xr − 0.5) − 1`. The former span `[xl, xr + 1)` also filled the right-edge pixel, so shared edges were drawn twice (for example a rectangle from x = 10 to 20 is now 10 pixels wide instead of 11). [r:320] [h:36-39]
 - Targets are convex polygons (up to 8 vertices). [h:23-24, 66-67]
 
 ### 8.3 Spans and the Z-test
-- The depth-key increment is computed as `(iz1 − iz0) << 16 / width` and added one pixel at a time in 16.16 fixed point. The portion clipped off at the left edge of the draw rectangle has the increment advanced accordingly beforehand. [r:156-166]
+- The depth key at the first pixel center is `izl + (izr − izl) × (x0 + 0.5 − xl) / (xr − xl)`, and the increment `(izr − izl) × 2^32 / (xr − xl)` (both 16.16, 64-bit integers) is added one pixel at a time. The portion clipped off at the left edge of the draw rectangle uses the same formula. Within the value ranges (|x| ≦ 2^20, depth < 2^24) every intermediate value fits in int64. [r:156-166]
 - The Z-test is performed only when Z is enabled, the polygon does not have the "no Z-test" flag, and y < 600. The condition is **depth key > Z-buffer** (equal values fail the test). If it passes, the color is written, and the Z-buffer is updated unless "no Z-write" is set. [r:168-199]
 - When the Z-test is not performed, an opaque pixel is written as-is, otherwise it is composited; the Z-buffer is left untouched either way. [r:176-187]
 
@@ -287,7 +288,7 @@ All division truncates toward zero.
 | Matrix slots | 16 | [h:77] |
 | Vertices per polygon (after clipping) | 8 | [h:23-24] |
 | Points for XFORM_POINTS | 2048 | [io:131] |
-| Z-buffer | 800×600 × 16bit | [r:28-30] |
+| Z-buffer | 800×600 × 32bit (24-bit depth keys) | [r:28-30] |
 | Screen-coordinate clamp (XFORM_POINTS) | ±16000 | [h:119] |
 
 ## 10. Usage example (3D shooter demo)
@@ -374,16 +375,16 @@ As with px68k, drawing at the end of each frame proceeds in the order "captured 
 
 ### 14.3 Z-buffer
 - px68k allocates 800×600, but in practice only the draw-rectangle area is needed.
-- With band processing, the Z-buffer only needs to be held on-chip for the size of one band (e.g., width 768 × 16 lines × 16bit ≈ 196Kbit ≈ 20 M10K blocks; 7 blocks for a width of 256). There would be no need to place the Z-buffer in DDR3 (estimate).
+- With band processing, the Z-buffer only needs to be held on-chip for the size of one band (e.g., width 768 × 16 lines × 24bit ≈ 295Kbit ≈ 29 M10K blocks; 10 blocks for a width of 256, with the same 24-bit depth key as px68k). There would be no need to place the Z-buffer in DDR3 (estimate).
 - This requires sorting polygons by band. Draw order (queue order) must still be preserved within a band ("drawn in enqueued order," per §6).
 
 ### 14.4 Notes for achieving pixel-exact matching with px68k
 | Item | Note | Part 1 reference |
 | :--- | :--- | :--- |
-| Edge intersections | Reproduce the truncate-toward-zero division using a per-line increment (quotient and remainder). Be careful with rounding of negative values | §8.2 |
-| Vertical range | The half-open interval `[ymin, ymax)`, sampled at integer Y | §8.2 |
-| Horizontal range | `[xl, xr + 1)` | §8.2 |
-| Depth-key interpolation | Division per edge vertically, a 16.16 increment horizontally. Advancing for the left-clipped portion uses the same formula | §8.2, §8.3 |
+| Edge intersections | Evaluate from the upper vertex and compute the 16.16 value at the row center (`y + 0.5`) with truncate-toward-zero division. When reproducing it with a per-line increment (quotient and remainder), be careful with rounding of negative values | §8.2 |
+| Vertical range | The half-open interval `[ymin, ymax)`, sampled at the row center `y + 0.5` | §8.2 |
+| Horizontal range | `ceil(xl − 0.5)` to `ceil(xr − 0.5) − 1` (pixel centers in `[xl, xr)`) | §8.2 |
+| Depth-key interpolation | 24-bit. Division per edge vertically, a 16.16 increment horizontally. The first pixel and the left-clipped portion use the same formula | §8.2, §8.3 |
 | Z-test | Passes on "greater than" (equal values fail) | §8.3 |
 | Compositing | `/255` is truncating integer division (do not approximate) | §8.5 |
 | Draw order | Exactly queue order. Lines (bounding box) are drawn last | §6 |
@@ -393,9 +394,9 @@ As with px68k, drawing at the end of each frame proceeds in the order "captured 
 | :--- | :--- | :--- | :--- | :--- |
 | Polygon-list ingestion / band sorting | ~800 | 4 | 0 | |
 | Edge increment computation (8 edges) and span generation | ~1,200 | 0 | 2 | Initial per-edge values could also be computed by ARM and passed in |
-| Z-test / Z-buffer (per band) | ~400 | 7-20 | 0 | Depends on the width of the draw rectangle |
+| Z-test / Z-buffer (per band) | ~400 | 10-29 | 0 | Depends on the width of the draw rectangle (24-bit) |
 | Compositing (normal / additive, `/255`) | ~600 | 0 | 3 | |
-| **Total** | **~3,000** | **~11-24** | **~5** | Includes lines (Bresenham) |
+| **Total** | **~3,000** | **~14-33** | **~5** | Includes lines (Bresenham) |
 
 Performance: at 100MHz and an average of 0.5 pixel/clock, about 900,000 pixels can be processed per frame (~18ms). This gives roughly 2.6x headroom over the largest measured figure of 340,000 pixels/frame (estimate).
 

@@ -206,7 +206,7 @@ In px68k, `CTRL_FLUSH_QUEUE` is automatically executed at the end of the emulato
 
 ```mermaid
 flowchart TD
-    Start["Draw request"] --> C1{"Rotation 0, no flip, alpha 255, COLOR_MOD 0xFFFF, BLEND 0?"}
+    Start["Draw request"] --> C1{"Rotation 0, no flip, alpha 255, BLEND 0?"}
     C1 -- Yes --> C2{"1:1 scale (Scale == 1.0)?"}
     C2 -- Yes --> Fast["Fast path: 1:1 rect copy + color key"]
     C2 -- No --> Scaled["Scaled path: independent X/Y DDA scaling + color key"]
@@ -215,7 +215,8 @@ flowchart TD
 
 - The top-left position for the Fast/Scaled paths is `fast_x = X_POS + CENTER_X - (int)(CENTER_X × ScaleX)` (same for Y). At 1:1 scale this is simply `X_POS`.
 - The texture increment for the Scaled path is `(width << 16) / dst_width` (`dst_width = (int)(width × ScaleX)`).
-- If `COLOR_MOD` is anything other than `0xFFFF` (including the reset value of 0), the Full path is taken, but the color does not actually change. The hardware uses the same path-selection conditions as px68k (since the sampling-position rounding differs slightly between the Fast/Scaled and Full paths).
+- `COLOR_MOD` is unimplemented (the color does not change), so it is not used for path selection. Previously any value other than `0xFFFF` (including the reset value of 0) sent the sprite to the Full path even though it looked the same. The hardware uses the same path-selection conditions as px68k (since the sampling-position rounding differs slightly between the Fast/Scaled and Full paths).
+- A sprite with `ALPHA = 0` is not drawn (fully transparent; the background stays).
 
 ### 3.2 Inverse affine transform and DDA
 
@@ -234,8 +235,9 @@ Texture coordinates:
 $$U = A \cdot (X_{scr} - X_{pos} - C_x) + B \cdot (Y_{scr} - Y_{pos} - C_y) + C_x$$
 $$V = C \cdot (X_{scr} - X_{pos} - C_x) + D \cdot (Y_{scr} - Y_{pos} - C_y) + C_y$$
 
-- **Draw region**: the bounding box obtained by transforming the texture's four corners with $M$ (each coordinate truncated with `(int)`, inclusive of the max), clipped to the screen. Within this region, pixels whose $(U, V)$ falls outside the texture are not drawn.
-- **Rounding rule**: $(U, V)$ are converted to integers by **truncation toward zero** (C's `(int)` cast), not `floor`, so $-1 < U < 0$ also maps to column 0. Reproduce this rule when aiming for pixel-exact matching.
+- **Draw region**: the bounding box obtained by transforming the texture's four corners with $M$ (rounded outward: `floor` on the min side, `ceil` on the max side, inclusive of the max), clipped to the screen. Within this region, pixels whose $(U, V)$ falls outside the texture are not drawn.
+- **Rounding rule**: $(U, V)$ are converted to integers with **`floor`** ($-1 < U < 0$ is outside the texture). The previous implementation truncated toward zero (C's `(int)`), which made only the left and top edges of the texture look one texel thicker. Samples are taken at the pixel's top-left (integer coordinates), matching the Fast path.
+- Drawing is skipped only when $\det M = 0$ (or non-finite); with scales of at least 1/256 this does not normally happen.
 - **DDA**: for each step of 1 in X, $U \mathrel{+}= A,\ V \mathrel{+}= C$. The starting value of each line, $U_0 + B \cdot row$, is computed with a single multiplication, limiting DDA error accumulation to within one line (at most 768 steps). Fixed-point uses signed 16.16 format (error over 768 steps is about 0.006 texels).
 
 > [!TIP] **Matrix computation happens on the ARM side**
@@ -396,7 +398,7 @@ void sylvia_draw_sprite(int id, int w, int h, int center_x_scr, int center_y_scr
     SYLVIA_REG_U16(0x00E) = (uint16_t)half_w;
     SYLVIA_REG_U16(0x010) = (uint16_t)half_h;
     SYLVIA_REG_U8(0x014)  = (uint8_t)alpha;         /* reset value 0 = invisible, so always set it */
-    SYLVIA_REG_U16(0x016) = 0xFFFF;                 /* COLOR_MOD: enables the Fast/Scaled paths */
+    SYLVIA_REG_U16(0x016) = 0xFFFF;                 /* COLOR_MOD: reserved (unimplemented); 0xFFFF recommended */
     SYLVIA_REG_U16(0x024) = (uint16_t)z_order;
     SYLVIA_REG_U8(0x028)  = 0;                      /* LAYER_PRI: reserved */
     SYLVIA_REG_U8(0x02A)  = (uint8_t)blend_mode;

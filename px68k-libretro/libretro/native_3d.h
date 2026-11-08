@@ -31,12 +31,22 @@
 #define N3D_PF_NOZWRITE  0x20  /* Z を書かない（半透明・加算はこちら） */
 
 /* 深度キー。near/z を 0..N3D_ZMAX に写したもので、値が大きいほど手前。
- * 1/z は画面空間で線形なので、スキャンラインでそのまま補間できる。 */
-#define N3D_ZMAX 65535
+ * 1/z は画面空間で線形なので、スキャンラインでそのまま補間できる。
+ * 内部は 24bit (Z バッファは 32bit 幅で保持)。16bit では near=1.0 のとき
+ * z が数百を超えると数十段階しか区別できず、遠方で Z ファイティングが起きる。
+ * ゲストとやり取りする深度 (DRAW_PRIMS の depth、XFORM_POINTS の出力) は
+ * 従来どおり 16bit で、N3D_DEPTH16_TO_KEY / N3D_KEY_TO_DEPTH16 で変換する。 */
+#define N3D_ZMAX 0xffffffu
+#define N3D_DEPTH16_TO_KEY(d)  ((((uint32_t)(d) & 0xffffu) << 8) | (((uint32_t)(d) & 0xffffu) >> 8))
+#define N3D_KEY_TO_DEPTH16(k)  ((uint16_t)((uint32_t)(k) >> 8))
+
+/* 画面座標の飽和範囲 (±2^20 画素)。ラスタライズの固定小数点演算が
+ * 64bit に収まるよう、投影結果と多角形の頂点をこの範囲に収める。 */
+#define N3D_SCREEN_LIMIT (1 << 20)
 
 typedef struct {
     int32_t x, y;           /* 画面座標 (整数ピクセル) */
-    int32_t z;              /* 深度キー 0..N3D_ZMAX */
+    uint32_t z;             /* 深度キー 0..N3D_ZMAX */
 } N3DVertex;
 
 typedef struct {

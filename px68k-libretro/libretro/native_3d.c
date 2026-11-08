@@ -47,7 +47,7 @@ int Native3D_TakeTouchedRows(int *y0, int *y1)
  * (フレームバッファの pitch と同じ理由で、可変にすると行がずれる)。 */
 #define ZBUF_W 800
 #define ZBUF_H 600
-static uint16_t g_zbuf[ZBUF_W * ZBUF_H];
+static uint32_t g_zbuf[ZBUF_W * ZBUF_H];   /* 24bit の深度キーを 32bit 幅で */
 static int      g_z_enable = 1;
 
 void Native3D_SetZEnable(int on)
@@ -148,7 +148,7 @@ void Native3D_ClearZ(void)
     if (w <= 0)
         return;
     for (y = g_vp_y0; y < g_vp_y1 && y < ZBUF_H; y++)
-        memset(&g_zbuf[y * ZBUF_W + g_vp_x0], 0, (size_t)w * 2);
+        memset(&g_zbuf[y * ZBUF_W + g_vp_x0], 0, (size_t)w * sizeof(g_zbuf[0]));
 }
 
 void Native3D_Clear(uint16_t color)
@@ -169,32 +169,63 @@ void Native3D_Clear(uint16_t color)
         Native3D_ClearZ();
 }
 
+/* 16.16 固定小数点の切り捨て / 切り上げ (負数でも正しく丸める) */
+static inline int64_t fx_floor64(int64_t v)
+{
+    return (v >= 0) ? (v >> 16) : -((-v + 0xffff) >> 16);
+}
+static inline int64_t fx_ceil64(int64_t v) { return -fx_floor64(-v); }
+
+static inline int32_t sat_screen(int64_t v)
+{
+    if (v < -N3D_SCREEN_LIMIT) return -N3D_SCREEN_LIMIT;
+    if (v >  N3D_SCREEN_LIMIT) return  N3D_SCREEN_LIMIT;
+    return (int32_t)v;
+}
+
+static inline uint32_t sat_key(uint32_t z)
+{
+    return (z > N3D_ZMAX) ? N3D_ZMAX : z;
+}
+
 /*
- * 1 スキャンラインを塗る（x1 は開いた端）。
- * iz0/iz1 は両端の深度キー。1/z は画面空間で線形なので直線補間でよい。
+ * 1 スキャンラインを塗る。
+ *   xl_fx / xr_fx: 画素中心の高さ (y + 0.5) での左右の辺の x (16.16)
+ *   izl / izr    : 同じ位置での深度キー (24bit)
+ * 塗るのは画素中心 (x + 0.5) が半開区間 [xl, xr) に入る画素。隣り合う多角形の
+ * 共有辺上の画素はちょうど片方だけが塗るので、半透明・加算で二重に合成されない。
+ * 1/z は画面空間で線形なので、画素中心での深度を直線補間する。
+ *
+ * 値域 (|x| <= 2^20 画素、深度 < 2^24) のもとで、すべての中間値は int64 に収まる:
+ *   dx_fx <= 2^37, diz * off_fx <= 2^61, diz << 32 <= 2^56。
  */
-static void fill_span(int y, int x0, int x1, int32_t iz0, int32_t iz1,
+static void fill_span(int y, int64_t xl_fx, int64_t xr_fx, uint32_t izl, uint32_t izr,
                       uint16_t color, int alpha, int add, uint8_t flags)
 {
-    uint16_t *p, *z;
-    int ztest, zwrite, n, span;
-    int32_t iz_fx, diz_fx;
+    uint16_t *p;
+    uint32_t *z;
+    int ztest, zwrite, n;
+    int64_t x0, x1, dx_fx, diz, off_fx, num, iz_fx, diz_fx;
 
-    span = x1 - x0;
-    if (span <= 0)
+    dx_fx = xr_fx - xl_fx;
+    if (dx_fx <= 0)
         return;
 
-    diz_fx = (int32_t)((((int64_t)(iz1 - iz0)) << 16) / span);
-    iz_fx  = iz0 << 16;
-
-    if (x0 < g_vp_x0) {
-        iz_fx += diz_fx * (g_vp_x0 - x0);
-        x0 = g_vp_x0;
-    }
-    if (x1 > g_vp_x1)
-        x1 = g_vp_x1;
+    /* 画素中心 x + 0.5 >= xl となる最小の x、x + 0.5 >= xr となる最小の x */
+    x0 = fx_ceil64(xl_fx - 0x8000);
+    x1 = fx_ceil64(xr_fx - 0x8000);
+    if (x0 < g_vp_x0) x0 = g_vp_x0;
+    if (x1 > g_vp_x1) x1 = g_vp_x1;
     if (x0 >= x1)
         return;
+
+    /* 先頭画素の中心での深度 (24.16) と 1 画素あたりの増分 */
+    diz    = (int64_t)izr - (int64_t)izl;
+    off_fx = (x0 << 16) + 0x8000 - xl_fx;          /* 0 <= off_fx < dx_fx */
+    num    = diz * off_fx;
+    iz_fx  = ((int64_t)izl << 16) + (num / dx_fx) * 65536
+           + ((num % dx_fx) * 65536) / dx_fx;
+    diz_fx = (diz * ((int64_t)1 << 32)) / dx_fx;
 
     ztest  = g_z_enable && !(flags & N3D_PF_NOZTEST) && y < ZBUF_H;
     zwrite = ztest && !(flags & N3D_PF_NOZWRITE);
@@ -202,7 +233,7 @@ static void fill_span(int y, int x0, int x1, int32_t iz0, int32_t iz1,
     touch_rows(y, y + 1);
     p = row_ptr(y) + x0;
     z = &g_zbuf[y * ZBUF_W + x0];
-    n = x1 - x0;
+    n = (int)(x1 - x0);
     g_pixel_count += (uint32_t)n;
 
     if (!ztest) {
@@ -219,7 +250,8 @@ static void fill_span(int y, int x0, int x1, int32_t iz0, int32_t iz1,
     }
 
     while (n--) {
-        uint16_t iz = (uint16_t)(iz_fx >> 16);
+        int64_t  v  = iz_fx >> 16;
+        uint32_t iz = (v < 0) ? 0u : (v > (int64_t)N3D_ZMAX) ? N3D_ZMAX : (uint32_t)v;
         if (iz > *z) {
             *p = (!add && alpha >= 255) ? color : n3d_blend(color, *p, alpha, add);
             if (zwrite)
@@ -289,6 +321,8 @@ void Native3D_DrawPoly(const N3DPoly *p)
 {
     int i, y, ymin, ymax;
     int add, alpha;
+    int32_t  vx[N3D_MAX_POLY_VERTS], vy[N3D_MAX_POLY_VERTS];
+    uint32_t vz[N3D_MAX_POLY_VERTS];
 
     if (!g_fb.buffer || !p || p->nv < 2 || p->nv > N3D_MAX_POLY_VERTS)
         return;
@@ -312,45 +346,60 @@ void Native3D_DrawPoly(const N3DPoly *p)
     if (p->nv < 3)
         return;
 
-    ymin = ymax = (int)p->v[0].y;
+    /* 頂点を飽和範囲に収める (呼び出し元が範囲外を渡しても演算があふれない) */
+    for (i = 0; i < p->nv; i++) {
+        vx[i] = sat_screen(p->v[i].x);
+        vy[i] = sat_screen(p->v[i].y);
+        vz[i] = sat_key(p->v[i].z);
+    }
+
+    ymin = ymax = vy[0];
     for (i = 1; i < p->nv; i++) {
-        int vy = (int)p->v[i].y;
-        if (vy < ymin) ymin = vy;
-        if (vy > ymax) ymax = vy;
+        if (vy[i] < ymin) ymin = vy[i];
+        if (vy[i] > ymax) ymax = vy[i];
     }
     if (ymin < g_vp_y0) ymin = g_vp_y0;
     if (ymax > g_vp_y1) ymax = g_vp_y1;
     if (ymin >= ymax)
         return;
 
+    /* 塗りの規則: 画素中心 (x + 0.5, y + 0.5) が多角形の内側 (左・上の辺を含み、
+     * 右・下の辺を含まない) にある画素を塗る。頂点は整数座標なので、行 y は
+     * 頂点 Y の半開区間 [ymin, ymax) になる。 */
     for (y = ymin; y < ymax; y++) {
-        int32_t xl = INT32_MAX, xr = INT32_MIN;
-        int32_t izl = 0, izr = 0;
+        int64_t  xl = INT64_MAX, xr = INT64_MIN;
+        uint32_t izl = 0, izr = 0;
 
         /* 各辺との交点。y は半開区間 [min,max) で判定するので、
          * 共有頂点で 2 回数えることがなく、凸なら必ず交点はちょうど 2 個。 */
         for (i = 0; i < p->nv; i++) {
-            const N3DVertex *a = &p->v[i];
-            const N3DVertex *b = &p->v[(i + 1) % p->nv];
-            int32_t ya = a->y, yb = b->y, lo, hi, x, iz, dy;
+            int j = (i + 1) % p->nv;
+            int ta, tb;
+            int64_t num2, den2, x;
+            uint32_t iz;
 
-            if (ya == yb)
+            if (vy[i] == vy[j])
                 continue;
-            lo = (ya < yb) ? ya : yb;
-            hi = (ya < yb) ? yb : ya;
-            if (y < lo || y >= hi)
+            /* 辺は常に上の頂点から下の頂点へ向けて計算する。隣の多角形が同じ辺を
+             * 逆向きに持っていても、交点がビット単位で一致する。 */
+            if (vy[i] < vy[j]) { ta = i; tb = j; } else { ta = j; tb = i; }
+            if (y < vy[ta] || y >= vy[tb])
                 continue;
 
-            dy = yb - ya;
-            x  = a->x + (int32_t)(((int64_t)(b->x - a->x) * (y - ya)) / dy);
-            iz = a->z + (int32_t)(((int64_t)(b->z - a->z) * (y - ya)) / dy);
+            /* t = (y + 0.5 - ya) / (yb - ya) = num2 / den2 */
+            num2 = 2 * ((int64_t)y - vy[ta]) + 1;
+            den2 = 2 * ((int64_t)vy[tb] - vy[ta]);
+            x  = ((int64_t)vx[ta] << 16)
+               + (((int64_t)vx[tb] - vx[ta]) * num2 * 65536) / den2;
+            iz = (uint32_t)((int64_t)vz[ta]
+               + (((int64_t)vz[tb] - (int64_t)vz[ta]) * num2) / den2);
             if (x < xl) { xl = x; izl = iz; }
             if (x > xr) { xr = x; izr = iz; }
         }
 
-        if (xl == INT32_MAX)
+        if (xl == INT64_MAX)
             continue;
-        fill_span(y, (int)xl, (int)xr + 1, izl, izr, p->color, alpha, add, p->flags);
+        fill_span(y, xl, xr, izl, izr, p->color, alpha, add, p->flags);
     }
 
     g_poly_count++;
@@ -660,7 +709,7 @@ int Native3D_ModelSet(int id, int nverts, int nfaces,
 typedef struct {
     int32_t cx, cy, cz;  /* カメラ空間 (Q16.16) */
     int32_t sx, sy;      /* 画面座標 (整数) */
-    int32_t iz;          /* 深度キー 0..N3D_ZMAX (大きいほど手前) */
+    uint32_t iz;         /* 深度キー 0..N3D_ZMAX (大きいほど手前) */
     int     visible;     /* ニア平面より奥にある */
 } XVert;
 
@@ -703,21 +752,24 @@ static inline int32_t xform_axis(const int32_t *r, int vx, int vy, int vz)
     return (int32_t)v;
 }
 
-static inline int32_t depth_key(int32_t cz)
+/* 24bit の深度キー。N3D_ZMAX (2^24-1) * near < 2^55 なので int64 に収まる。 */
+static inline uint32_t depth_key(int32_t cz)
 {
     int64_t k;
     if (cz <= g_proj_near)
         return N3D_ZMAX;
     k = ((int64_t)N3D_ZMAX * g_proj_near) / cz;
     if (k < 1) k = 1;
-    return (int32_t)k;
+    return (uint32_t)k;
 }
 
+/* 投影。結果は ±N3D_SCREEN_LIMIT で飽和させる。int32 へそのまま切り詰めると、
+ * NEAR を極端に小さくしたときに値が巻き戻り、画面全体を覆う多角形になる。 */
 static inline void project(int32_t cx, int32_t cy, int32_t cz,
                            int32_t *sx, int32_t *sy)
 {
-    *sx = g_proj_cx + (int32_t)(((int64_t)cx * g_proj_dist) / ((int64_t)cz * 256));
-    *sy = g_proj_cy + (int32_t)(((int64_t)cy * g_proj_dist) / ((int64_t)cz * 256));
+    *sx = sat_screen((int64_t)g_proj_cx + ((int64_t)cx * g_proj_dist) / ((int64_t)cz * 256));
+    *sy = sat_screen((int64_t)g_proj_cy + ((int64_t)cy * g_proj_dist) / ((int64_t)cz * 256));
 }
 
 /* RGB565 に明るさ（0-255 の係数）を掛ける */
@@ -761,8 +813,9 @@ static int clip_near(const CVert *in, int n, CVert *out)
             if (dz == 0)
                 continue;
             t = (((int64_t)g_proj_near - a->z) << 16) / dz;   /* Q16 */
-            out[m].x = a->x + (int32_t)(((int64_t)(b->x - a->x) * t) >> 16);
-            out[m].y = a->y + (int32_t)(((int64_t)(b->y - a->y) * t) >> 16);
+            /* 差は int64 で取る (int32 のまま引くと ±2^31 付近であふれる) */
+            out[m].x = (int32_t)((int64_t)a->x + ((((int64_t)b->x - a->x) * t) >> 16));
+            out[m].y = (int32_t)((int64_t)a->y + ((((int64_t)b->y - a->y) * t) >> 16));
             out[m].z = g_proj_near;
             m++;
         }
@@ -929,9 +982,17 @@ int Native3D_BuildModelPolys(int model_id, const N3DMat *model_mat,
             p->v[k].x = p->v[k].y = p->v[k].z = 0;
 
         /* 画面座標の符号つき面積でバックフェースカリング。
-         * 法線を使わないので、モデルの法線が壊れていても表裏が一貫する。 */
-        area2 = (int64_t)(p->v[1].x - p->v[0].x) * (p->v[2].y - p->v[0].y)
-              - (int64_t)(p->v[1].y - p->v[0].y) * (p->v[2].x - p->v[0].x);
+         * 法線を使わないので、モデルの法線が壊れていても表裏が一貫する。
+         * 面積は全頂点から求める (靴ひも公式)。先頭 3 頂点だけで判定すると、
+         * その 3 点が一直線に並ぶ四角形や、ニアクリップで生じた頂点を含む
+         * 多角形が面積 0 として捨てられてしまう。座標は ±2^20 に飽和済みなので
+         * 各項は 2^41 未満。 */
+        area2 = 0;
+        for (k = 0; k < nv; k++) {
+            const N3DVertex *a = &p->v[k];
+            const N3DVertex *b = &p->v[(k + 1) % nv];
+            area2 += (int64_t)a->x * b->y - (int64_t)b->x * a->y;
+        }
         if (area2 == 0)
             continue;
         if (!(flags & N3D_PF_WIRE) && !(s->flags & 0x01) && area2 > 0)   /* bit0 = 両面 */
@@ -943,15 +1004,18 @@ int Native3D_BuildModelPolys(int model_id, const N3DMat *model_mat,
         if (f->fflags & N3D_FF_EMISSIVE) {
             lum = 255;
         } else {
-            double ux = (double)(cv[1].x - cv[0].x), uy = (double)(cv[1].y - cv[0].y),
-                   uz = (double)(cv[1].z - cv[0].z);
-            double vx = (double)(cv[2].x - cv[0].x), vy = (double)(cv[2].y - cv[0].y),
-                   vz = (double)(cv[2].z - cv[0].z);
-            double nx = uy * vz - uz * vy;
-            double ny = uz * vx - ux * vz;
-            double nz = ux * vy - uy * vx;
-            double nl = sqrt(nx * nx + ny * ny + nz * nz);
-            double d;
+            /* 法線は全頂点から Newell 法で求める (先頭 3 点が一直線でも求まる)。
+             * 差は double で取るので int32 のあふれも起きない。 */
+            double nx = 0.0, ny = 0.0, nz = 0.0, nl, d;
+            int    kk;
+            for (kk = 0; kk < nv; kk++) {
+                const CVert *a = &cv[kk];
+                const CVert *b = &cv[(kk + 1) % nv];
+                nx += ((double)a->y - b->y) * ((double)a->z + b->z);
+                ny += ((double)a->z - b->z) * ((double)a->x + b->x);
+                nz += ((double)a->x - b->x) * ((double)a->y + b->y);
+            }
+            nl = sqrt(nx * nx + ny * ny + nz * nz);
 
             if (nl < 1e-9) {
                 lum = g_ambient;
@@ -1038,7 +1102,10 @@ int Native3D_XformPoints(const N3DPointIn *in, N3DPointOut *out, int count)
         if (sy >  N3D_XFORM_CLAMP) sy =  N3D_XFORM_CLAMP;
         out[i].sx = (int16_t)sx;
         out[i].sy = (int16_t)sy;
-        out[i].depth = (uint16_t)depth_key(cz);
+        /* ゲストへの出力は 16bit。0 は「不可視」なので見える点は 1 以上にする */
+        out[i].depth = N3D_KEY_TO_DEPTH16(depth_key(cz));
+        if (out[i].depth == 0)
+            out[i].depth = 1;
         vis++;
     }
 
