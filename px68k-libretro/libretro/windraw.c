@@ -177,6 +177,35 @@ void FASTCALL WinDraw_Draw(void)
 		NativeSpriteIO_FlushQueue();
 	}
 #endif
+
+#if defined(USE_NATIVE_SPRITE_IO) || defined(USE_NATIVE_3D_IO)
+	/* ネイティブスプライト / 3D は ScrBuf に直接描いている。WinDraw_DrawLine は
+	 * TextDirtyLine が立っていない行を描き直さないので、そのままだと背景の
+	 * 変わらない行に前フレームの絵が残り (残像)、半透明・加算は毎フレーム
+	 * 重ねて合成されて濃くなっていく。描いた行を dirty にして、次のフレームで
+	 * エミュレータに元の画面を描き直させる。 */
+	{
+		int y0 = WINDRAW_SCRBUF_LINES, y1 = 0, a, b, y;
+#ifdef USE_NATIVE_3D_IO
+		if (Native3D_TakeTouchedRows(&a, &b)) {
+			if (a < y0) y0 = a;
+			if (b > y1) y1 = b;
+		}
+#endif
+#ifdef USE_NATIVE_SPRITE_IO
+		if (NativeSprite_TakeTouchedRows(&a, &b)) {
+			if (a < y0) y0 = a;
+			if (b > y1) y1 = b;
+		}
+#endif
+		if (y0 < 0)
+			y0 = 0;
+		if (y1 > WINDRAW_SCRBUF_LINES)
+			y1 = WINDRAW_SCRBUF_LINES;
+		for (y = y0; y < y1; y++)
+			TextDirtyLine[y] = 1;
+	}
+#endif
 }
 
 #define WD_MEMCPY(src) memcpy(&ScrBuf[adr], (src), TextDotX * 2)

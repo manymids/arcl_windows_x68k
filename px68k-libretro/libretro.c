@@ -3697,6 +3697,19 @@ static void WinX68k_Exec(void)
    FDD_SetFDInt();
    if (!DispFrame)
       WinDraw_Draw();
+   else
+   {
+      /* 表示しないフレームでも、PRESENT 未使用モードのキューはフレーム単位で
+       * 捨てる (FLUSH が来ないまま溜まると、次の表示フレームで古い分まで描かれる) */
+#ifdef USE_NATIVE_3D_IO
+      extern void Native3DIO_SkipFrame(void);
+      Native3DIO_SkipFrame();
+#endif
+#ifdef USE_NATIVE_SPRITE_IO
+      extern void NativeSpriteIO_SkipFrame(void);
+      NativeSpriteIO_SkipFrame();
+#endif
+   }
 
    t_end = timeGetTime();
 #if defined(PX68K_STANDALONE_FRONTEND)

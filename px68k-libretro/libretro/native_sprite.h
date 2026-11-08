@@ -34,7 +34,7 @@ typedef struct {
     bool flip_y;            /* Y方向反転 */
     uint16_t color_mod;     /* 色調整（0xFFFF = 変更なし） */
     int alpha;              /* アルファ値（0-255、255 = 不透明） */
-    int z_order;            /* 表示順序（Z-order、小さい値が前面） */
+    int z_order;            /* 表示順序（Z-order、大きい値が前面。昇順に描く） */
     int layer_priority;     /* レイヤー優先度（0=最前面、255=最背面） */
     int blend_mode;         /* 合成モード（0=通常、1=加算、2=減算、3=乗算） */
 } SpriteDrawParams;
@@ -89,6 +89,10 @@ typedef struct {
 
 void NativeSprite_GetStats(SpriteStats *stats);
 void NativeSprite_ResetStats(void);
+
+/* 前回呼び出し以降に書き換えた行範囲 [*y0, *y1) を返してリセットする。
+ * 何も描いていなければ 0 を返す。 */
+int NativeSprite_TakeTouchedRows(int *y0, int *y1);
 
 #endif /* _NATIVE_SPRITE_H */
 

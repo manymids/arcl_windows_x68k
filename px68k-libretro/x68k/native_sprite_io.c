@@ -77,9 +77,23 @@ static SpriteDrawQueue g_present_queue[MAX_SPRITES];
 static int g_present_count = 0;
 static int g_uses_present = 0;
 
-/* セーブステート用バッファ（2MB: ヘッダ + スプライトピクセルデータ） */
+/* セーブステート用バッファ（2MB 固定: ヘッダ表 + スプライトピクセルデータ）
+ *
+ * v2 形式 (先頭が NSPR_STATE_MAGIC):
+ *   magic u32 | data_used u32 | スロット表 256 x 12 バイト | 画素データ
+ *   スロット表: state u8 (0=なし, 1=画素あり, 2=画素は入りきらず省略),
+ *               pad u8, w u16, h u16, trans u16, pixel_size u32
+ *   ヘッダ表を先頭にまとめて置くので、画素が入りきらなくても表は必ず書ける。
+ *   入りきらないスロットは state=2 として寸法と透明色だけ残し、ロード時は
+ *   透明色で塗った空スロットとして作り直す（範囲外に書くことは無い）。
+ *
+ * 旧形式 (先頭 u32 = used、最大 2MB なので magic とは衝突しない) もロードだけ受け付ける。 */
 #define NATIVE_SPRITE_STATE_BUF_SIZE (2 * 1024 * 1024)
-#define NATIVE_SPRITE_STATE_HEADER_SIZE (4 + 256 * 11)  /* used_size(4) + 256*(exists(1)+w(2)+h(2)+trans(2)+pixel_size(4)) */
+#define NSPR_STATE_MAGIC        0x3250534eu   /* 'NSP2' (LE) */
+#define NSPR_STATE_ENTRY_SIZE   12
+#define NSPR_STATE_TABLE_OFS    8
+#define NSPR_STATE_DATA_OFS     (NSPR_STATE_TABLE_OFS + MAX_SPRITES * NSPR_STATE_ENTRY_SIZE)
+#define NSPR_LEGACY_ENTRY_SIZE  11
 static uint8_t g_native_sprite_state_buf[NATIVE_SPRITE_STATE_BUF_SIZE];
 
 /* 制御レジスタのビット定義 */
@@ -163,7 +177,8 @@ uint8_t FASTCALL NativeSpriteIO_Read(uint32_t adr)
     /* ステータスレジスタは読み取り専用 */
     if (offset == REG_STATUS) {
         uint8_t status = 0;
-        if (g_active_sprite_id >= 0 && g_sprites[g_active_sprite_id])
+        if (g_active_sprite_id >= 0 && g_active_sprite_id < MAX_SPRITES &&
+            g_sprites[g_active_sprite_id])
             status |= 0x01; /* スプライト有効 */
         return status;
     }
@@ -191,6 +206,10 @@ void FASTCALL NativeSpriteIO_Write(uint32_t adr, uint8_t data)
                 uint16_t width = (g_sprite_regs[REG_DATA_WIDTH] << 8) | g_sprite_regs[REG_DATA_WIDTH + 1];
                 uint16_t height = (g_sprite_regs[REG_DATA_HEIGHT] << 8) | g_sprite_regs[REG_DATA_HEIGHT + 1];
 
+                /* STATUS bit0 は「最後の CREATE が成功し、そのスロットが存在する」。
+                 * 失敗 (範囲外サイズ・確保失敗) では -1 にして 0 を返す。
+                 * 以前の成功したスロット番号を残すと、失敗したのに 1 が読めてしまう。 */
+                g_active_sprite_id = -1;
                 if (width > 0 && width <= 512 && height > 0 && height <= 512) {
                     if (NativeSpriteIO_Reshape(sprite_id, width, height)) {
                         g_active_sprite_id = sprite_id;
@@ -241,9 +260,15 @@ void FASTCALL NativeSpriteIO_Write(uint32_t adr, uint8_t data)
                     height = g_sprites[sprite_id]->height;
                     (void)height;
 
-                    /* X68000のメモリからスプライトデータを読み込む */
+                    /* X68000のメモリからスプライトデータを読み込む。
+                     * MEM は 0xc00000 バイトしか確保されていないので、先頭だけでなく
+                     * 末尾 (data_addr + w*h*2) も RAM に収まることを確かめる。
+                     * MEM はワード単位でバイトが入れ替わって格納されているため、
+                     * 奇数アドレスは 16bit 単位で読めない (色が崩れる) ので拒否する。 */
                     extern uint8_t *MEM;
-                    if (data_addr < 0xc00000) { /* RAM領域 */
+                    uint32_t bytes = (uint32_t)width * (uint32_t)height * 2u;
+                    if (MEM && !(data_addr & 1) && data_addr < 0xc00000 &&
+                        bytes <= 0xc00000u - data_addr) { /* RAM領域 */
                         const uint16_t *src = (const uint16_t*)(MEM + data_addr);
                         NativeSprite_SetPixels(g_sprites[sprite_id], src, width * 2);
                     }
@@ -382,6 +407,17 @@ void NativeSpriteIO_FlushQueue(void)
     NativeSpriteIO_Write(NATIVE_SPRITE_IO_BASE + REG_CONTROL, g_sprite_regs[REG_CONTROL]);
 }
 
+/* 表示しないフレーム (フレームスキップ) の末尾。コアは WinDraw_Draw を呼ばない
+ * ので FLUSH が来ない。PRESENT 未使用モードでは FLUSH と同じくキューを空にする
+ * (描かないだけ)。これが無いと、スキップ中のフレームのキューが溜まり、次に
+ * 表示するフレームで古い位置のスプライトまで重ねて描かれ、256 件の上限で
+ * 新しい描画が捨てられる。PRESENT 使用モードでは何もしない。 */
+void NativeSpriteIO_SkipFrame(void)
+{
+    if (!g_uses_present)
+        g_draw_queue_count = 0;
+}
+
 /* メモリマッピングテーブルに登録するための関数 */
 uint8_t FASTCALL NativeSpriteIO_ReadWrapper(uint32_t adr)
 {
@@ -426,53 +462,170 @@ static uint32_t nsprite_state_read_le32(const uint8_t **p)
     return v;
 }
 
-/* セーブ前: g_sprites の内容を g_native_sprite_state_buf にエンコード */
+/* スロットを寸法と透明色から作る（画素は呼び出し側で埋める） */
+static NativeSprite *nsprite_state_make(uint16_t w, uint16_t h, uint16_t trans)
+{
+    NativeSprite *s;
+    if (w == 0 || w > 512 || h == 0 || h > 512)
+        return NULL;
+    s = NativeSprite_Create((int)w, (int)h);
+    if (s)
+        NativeSprite_SetTransparent(s, trans);
+    return s;
+}
+
+static void nsprite_state_fill(NativeSprite *s, uint16_t c)
+{
+    size_t k, n = (size_t)s->width * (size_t)s->height;
+    for (k = 0; k < n; k++)
+        s->pixels[k] = c;
+}
+
+/* セーブ前: g_sprites の内容を g_native_sprite_state_buf にエンコード (v2 形式)。
+ * スロット表を先に固定位置へ置き、画素は残り容量に入る分だけ詰める。
+ * どの入力でもバッファの外には書かない。 */
 static void NativeSpriteIO_EncodeStateBuffer(void)
 {
-    uint8_t *p = g_native_sprite_state_buf;
-    uint32_t used = NATIVE_SPRITE_STATE_HEADER_SIZE;
-    int i;
+    uint8_t *buf = g_native_sprite_state_buf;
+    uint8_t *q;
+    uint32_t data = NSPR_STATE_DATA_OFS;
+    int i, dropped = 0;
 
+    memset(buf, 0, NSPR_STATE_DATA_OFS);
     for (i = 0; i < MAX_SPRITES; i++) {
-        if (g_sprites[i] && g_sprites[i]->width > 0 && g_sprites[i]->height > 0) {
-            uint32_t pixel_size = (uint32_t)g_sprites[i]->width * (uint32_t)g_sprites[i]->height * 2u;
-            if (used + pixel_size > NATIVE_SPRITE_STATE_BUF_SIZE)
-                pixel_size = NATIVE_SPRITE_STATE_BUF_SIZE - used;
-            if (pixel_size > 0u)
-                used += pixel_size;
+        const NativeSprite *s = g_sprites[i];
+        uint32_t pixel_size;
+
+        if (!s || !s->pixels || s->width <= 0 || s->height <= 0)
+            continue;   /* state 0 = スロットなし */
+
+        q = buf + NSPR_STATE_TABLE_OFS + i * NSPR_STATE_ENTRY_SIZE;
+        pixel_size = (uint32_t)s->width * (uint32_t)s->height * 2u;
+        if (pixel_size <= NATIVE_SPRITE_STATE_BUF_SIZE - data) {
+            *q++ = 1;
+            memcpy(buf + data, s->pixels, pixel_size);
+            data += pixel_size;
+        } else {
+            *q++ = 2;   /* 寸法と透明色だけ残す */
+            pixel_size = 0;
+            dropped++;
         }
+        *q++ = 0;
+        nsprite_state_write_le16(&q, (uint16_t)s->width);
+        nsprite_state_write_le16(&q, (uint16_t)s->height);
+        nsprite_state_write_le16(&q, s->transparent);
+        nsprite_state_write_le32(&q, pixel_size);
     }
 
-    nsprite_state_write_le32(&p, used);
+    /* 使っていない末尾は 0 にしてステートの内容を決定的にする */
+    if (data < NATIVE_SPRITE_STATE_BUF_SIZE)
+        memset(buf + data, 0, NATIVE_SPRITE_STATE_BUF_SIZE - data);
+
+    q = buf;
+    nsprite_state_write_le32(&q, NSPR_STATE_MAGIC);
+    nsprite_state_write_le32(&q, data);
+
+    if (dropped)
+        fprintf(stderr, "[NSPR] savestate: %d sprite slot(s) did not fit in the %u-byte "
+                "state buffer; their pixels are not saved (restored as transparent)\n",
+                dropped, (unsigned)NATIVE_SPRITE_STATE_BUF_SIZE);
+}
+
+static void NativeSpriteIO_DecodeV2(void)
+{
+    const uint8_t *buf = g_native_sprite_state_buf;
+    const uint8_t *p = buf + 4;
+    uint32_t used = nsprite_state_read_le32(&p);
+    uint32_t data = NSPR_STATE_DATA_OFS;
+    int i;
+
+    if (used < NSPR_STATE_DATA_OFS || used > NATIVE_SPRITE_STATE_BUF_SIZE)
+        return;
+
     for (i = 0; i < MAX_SPRITES; i++) {
-        if (g_sprites[i] && g_sprites[i]->width > 0 && g_sprites[i]->height > 0) {
-            uint32_t pixel_size = (uint32_t)g_sprites[i]->width * (uint32_t)g_sprites[i]->height * 2u;
-            uint32_t remain = (uint32_t)(NATIVE_SPRITE_STATE_BUF_SIZE - (p - g_native_sprite_state_buf));
-            if (pixel_size > remain)
-                pixel_size = remain;
-            *p++ = 1;
-            nsprite_state_write_le16(&p, (uint16_t)g_sprites[i]->width);
-            nsprite_state_write_le16(&p, (uint16_t)g_sprites[i]->height);
-            nsprite_state_write_le16(&p, g_sprites[i]->transparent);
-            nsprite_state_write_le32(&p, pixel_size);
-            memcpy(p, g_sprites[i]->pixels, pixel_size);
-            p += pixel_size;
+        uint8_t state;
+        uint16_t w, h, trans;
+        uint32_t pixel_size;
+        NativeSprite *s;
+
+        p = buf + NSPR_STATE_TABLE_OFS + i * NSPR_STATE_ENTRY_SIZE;
+        state = *p++;
+        p++;
+        w = nsprite_state_read_le16(&p);
+        h = nsprite_state_read_le16(&p);
+        trans = nsprite_state_read_le16(&p);
+        pixel_size = nsprite_state_read_le32(&p);
+
+        if (state == 0)
+            continue;
+        s = nsprite_state_make(w, h, trans);
+        if (!s)
+            continue;
+        if (state == 1 && pixel_size == (uint32_t)w * (uint32_t)h * 2u &&
+            pixel_size <= used - data) {
+            memcpy(s->pixels, buf + data, pixel_size);
+            data += pixel_size;
         } else {
-            *p++ = 0;
-            nsprite_state_write_le16(&p, 0);
-            nsprite_state_write_le16(&p, 0);
-            nsprite_state_write_le16(&p, 0);
-            nsprite_state_write_le32(&p, 0);
+            if (state == 1)
+                data = used;    /* 表と画素が食い違う = 壊れている。以後の画素は使わない */
+            nsprite_state_fill(s, trans);
         }
+        g_sprites[i] = s;
     }
 }
 
-/* ロード後: g_native_sprite_state_buf から g_sprites を復元 */
+/* 旧形式: used u32 のあとに (exists u8, w, h, trans u16, pixel_size u32, 画素) が
+ * 256 個並ぶ。旧エンコーダは末尾で画素を切り詰めることがあったので、
+ * 記録された pixel_size で必ず読み進め、バッファ末尾を越えたら打ち切る。 */
+static void NativeSpriteIO_DecodeLegacy(void)
+{
+    const uint8_t *buf = g_native_sprite_state_buf;
+    const uint8_t *end = buf + NATIVE_SPRITE_STATE_BUF_SIZE;
+    const uint8_t *p = buf;
+    uint32_t used = nsprite_state_read_le32(&p);
+    int i;
+
+    if (used < 4 + NSPR_LEGACY_ENTRY_SIZE || used > NATIVE_SPRITE_STATE_BUF_SIZE)
+        return;
+
+    for (i = 0; i < MAX_SPRITES; i++) {
+        uint8_t exists;
+        uint16_t w, h, trans;
+        uint32_t pixel_size;
+
+        if (end - p < NSPR_LEGACY_ENTRY_SIZE)
+            break;
+        exists = *p++;
+        w = nsprite_state_read_le16(&p);
+        h = nsprite_state_read_le16(&p);
+        trans = nsprite_state_read_le16(&p);
+        pixel_size = nsprite_state_read_le32(&p);
+
+        if (!exists)
+            continue;
+        if (pixel_size > (uint32_t)(end - p))
+            break;
+        if (pixel_size == (uint32_t)w * (uint32_t)h * 2u) {
+            NativeSprite *s = nsprite_state_make(w, h, trans);
+            if (s) {
+                memcpy(s->pixels, p, pixel_size);
+                g_sprites[i] = s;
+            }
+        }
+        p += pixel_size;
+    }
+}
+
+/* ロード後: g_native_sprite_state_buf から g_sprites を復元。
+ * 先頭 4 バイトが 0 のままならステートにスプライトデータが無かったので現状維持。 */
 static void NativeSpriteIO_DecodeStateBuffer(void)
 {
     const uint8_t *p = g_native_sprite_state_buf;
-    uint32_t used;
+    uint32_t head = nsprite_state_read_le32(&p);
     int i;
+
+    if (head == 0)
+        return;
 
     for (i = 0; i < MAX_SPRITES; i++) {
         if (g_sprites[i]) {
@@ -481,29 +634,10 @@ static void NativeSpriteIO_DecodeStateBuffer(void)
         }
     }
 
-    used = nsprite_state_read_le32(&p);
-    if (used < 4 + 11 || used > NATIVE_SPRITE_STATE_BUF_SIZE)
-        return;
-
-    for (i = 0; i < MAX_SPRITES; i++) {
-        uint8_t exists = *p++;
-        uint16_t w = nsprite_state_read_le16(&p);
-        uint16_t h = nsprite_state_read_le16(&p);
-        uint16_t trans = nsprite_state_read_le16(&p);
-        uint32_t pixel_size = nsprite_state_read_le32(&p);
-
-        if (exists && w > 0 && h <= 512 && pixel_size == (uint32_t)w * (uint32_t)h * 2u) {
-            NativeSprite *s = NativeSprite_Create((int)w, (int)h);
-            if (s && pixel_size <= (uint32_t)(NATIVE_SPRITE_STATE_BUF_SIZE - (p - g_native_sprite_state_buf))) {
-                NativeSprite_SetTransparent(s, trans);
-                memcpy(s->pixels, p, pixel_size);
-                g_sprites[i] = s;
-            } else if (s) {
-                NativeSprite_Destroy(s);
-            }
-            p += pixel_size;
-        }
-    }
+    if (head == NSPR_STATE_MAGIC)
+        NativeSpriteIO_DecodeV2();
+    else
+        NativeSpriteIO_DecodeLegacy();
 }
 
 int NativeSpriteIO_StateAction(StateMem *sm, int load, int data_only)
@@ -514,17 +648,35 @@ int NativeSpriteIO_StateAction(StateMem *sm, int load, int data_only)
         SFVARN(g_active_sprite_id, "NSpriteActiveId"),
         SFVARN(g_draw_queue_count, "NSpriteQueueCnt"),
         SFARRAYN(g_draw_queue, (uint32_t)(MAX_SPRITES * sizeof(SpriteDrawQueue)), "NSpriteQueue"),
+        /* 確定済みキューも保存する。保存しないとロード直後 (と runahead/rewind の
+         * 巻き戻し後) に、ロード前のセッションの確定フレームが描かれてしまう。 */
+        SFVARN(g_uses_present, "NSpriteUsesPresent"),
+        SFVARN(g_present_count, "NSpritePresentCnt"),
+        SFARRAYN(g_present_queue, (uint32_t)(MAX_SPRITES * sizeof(SpriteDrawQueue)), "NSpritePresent"),
         SFARRAYN(g_native_sprite_state_buf, NATIVE_SPRITE_STATE_BUF_SIZE, "NSpriteData"),
         SFEND
     };
 
-    if (!load)
+    if (!load) {
         NativeSpriteIO_EncodeStateBuffer();
+    } else {
+        /* 旧ステートに無い項目は既定値のままにする */
+        g_uses_present = 0;
+        g_present_count = 0;
+        memset(g_native_sprite_state_buf, 0, 4);
+    }
 
     ret = PX68KSS_StateAction(sm, load, data_only, StateRegs, "X68K_NSpriteIO", false);
 
-    if (ret && load)
+    if (ret && load) {
         NativeSpriteIO_DecodeStateBuffer();
+        if (g_draw_queue_count < 0 || g_draw_queue_count > MAX_SPRITES)
+            g_draw_queue_count = 0;
+        if (g_present_count < 0 || g_present_count > MAX_SPRITES)
+            g_present_count = 0;
+        if (g_active_sprite_id < -1 || g_active_sprite_id >= MAX_SPRITES)
+            g_active_sprite_id = -1;
+    }
 
     return ret;
 }

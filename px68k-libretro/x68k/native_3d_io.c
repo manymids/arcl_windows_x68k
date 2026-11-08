@@ -393,8 +393,8 @@ static void cmd_draw_prims(void)
  * P2: モデル取り込みと行列コマンド
  * ---------------------------------------------------------------------- */
 
-#define MODEL_MAX_VERTS 1024
-#define MODEL_MAX_FACES 1024
+#define MODEL_MAX_VERTS N3D_MAX_MODEL_VERTS
+#define MODEL_MAX_FACES N3D_MAX_MODEL_FACES
 
 static N3DModelVert g_up_verts[MODEL_MAX_VERTS];
 static N3DFace      g_up_faces[MODEL_MAX_FACES];
@@ -740,8 +740,14 @@ static void draw_frame(const N3DFrame *f, const N3DPoly *polys)
     Native3D_SetZEnable(f->z_enable);
     Native3D_ResetCounters();
 
+    /* Z バッファはフレームごとに必ず最遠へ戻す。CLEAR (色の塗りつぶし) を
+     * 使わないフレーム (背景に X68000 の画面を見せる用途) でも、前フレームの
+     * 深度が残ると奥へ動いた物体が消える。PRESENT 済みフレームを描き直すとき
+     * も、前回自分が書いた深度と等しくなって描かれなくなる。 */
     if (f->do_clear)
         Native3D_Clear(f->clear_color);
+    else if (f->z_enable)
+        Native3D_ClearZ();
 
     for (i = 0; i < f->count; i++)
         if (!(polys[i].flags & N3D_PF_NOZWRITE) || polys[i].nv != 2)
@@ -917,14 +923,35 @@ void Native3DIO_FlushQueue(void)
     cmd_flush();
 }
 
+/* 表示しないフレーム (フレームスキップ) の末尾 (libretro.c)。FLUSH が来ないので、
+ * PRESENT 未使用モードでは FLUSH と同じくキューを空にする (描かないだけ)。 */
+void Native3DIO_SkipFrame(void)
+{
+    if (!g_uses_present) {
+        g_queue_hdr.count = 0;
+        g_queue_hdr.do_clear = 0;
+    }
+}
+
 #ifdef USE_NATIVE_3D_IO
 /*
  * セーブステート。
  * 時刻と両キューを保存する。CPU は描画リストの組み立て途中でも止まるので、
  * 確定済みフレームだけでは復元後の最初の PRESENT が欠ける。
+ * 行列レジスタ・投影・ライト・フォグ・モデルも保存する (native_3d.c の
+ * Native3D_SaveGeometry)。Z バッファは毎フレーム描画前に消すので保存しない。
  */
+static uint8_t g_geom_state_buf[N3D_GEOM_STATE_SIZE];
+
+static void clamp_frame(N3DFrame *f)
+{
+    if (f->count < 0 || f->count > N3D_MAX_POLYS)
+        f->count = 0;
+}
+
 int Native3DIO_StateAction(StateMem *sm, int load, int data_only)
 {
+    int ok;
     SFORMAT StateRegs[] = {
         SFARRAYN(g_regs, NATIVE_3D_IO_SIZE, "N3DRegs"),
         SFVARN(g_uses_present, "N3DUsesPresent"),
@@ -935,10 +962,23 @@ int Native3DIO_StateAction(StateMem *sm, int load, int data_only)
         SFVARN(g_flushed_seq, "N3DFlushedSeq"),
         SFARRAYN(&g_queue_hdr, (uint32_t)sizeof(N3DFrame), "N3DQueueHdr"),
         SFARRAYN(g_queue, (uint32_t)sizeof(g_queue), "N3DQueue"),
+        SFARRAYN(g_geom_state_buf, (uint32_t)sizeof(g_geom_state_buf), "N3DGeometry"),
         SFEND
     };
-    int ok = PX68KSS_StateAction(sm, load, data_only, StateRegs, "X68K_N3DIO", false);
-    if (load) reset_perf();
+
+    if (!load)
+        Native3D_SaveGeometry(g_geom_state_buf, sizeof(g_geom_state_buf));
+    else
+        memset(g_geom_state_buf, 0, 4);   /* 旧ステートに無ければ現状維持 */
+
+    ok = PX68KSS_StateAction(sm, load, data_only, StateRegs, "X68K_N3DIO", false);
+    if (load) {
+        if (ok)
+            Native3D_LoadGeometry(g_geom_state_buf, sizeof(g_geom_state_buf));
+        clamp_frame(&g_queue_hdr);
+        clamp_frame(&g_present_hdr);
+        reset_perf();
+    }
     return ok;
 }
 #endif

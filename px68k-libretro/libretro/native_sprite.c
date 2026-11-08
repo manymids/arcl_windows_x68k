@@ -23,6 +23,27 @@ static FrameBuffer g_framebuffer = { NULL, 0, 0, 0 };
 /* パフォーマンス統計 */
 static SpriteStats g_stats = { 0, 0, 0.0 };
 
+/* 描画で書き換えたフレームバッファの行範囲 [g_touch_y0, g_touch_y1)。
+ * ScrBuf は変化のない行をエミュレータが描き直さないので、ここに描いた行は
+ * 次フレームで描き直させる必要がある (windraw.c が TextDirtyLine に反映する)。 */
+static int g_touch_y0 = 0x7fffffff, g_touch_y1 = 0;
+
+static inline void touch_rows(int y0, int y1)
+{
+    if (y0 < g_touch_y0) g_touch_y0 = y0;
+    if (y1 > g_touch_y1) g_touch_y1 = y1;
+}
+
+int NativeSprite_TakeTouchedRows(int *y0, int *y1)
+{
+    int any = g_touch_y1 > g_touch_y0;
+    if (y0) *y0 = g_touch_y0;
+    if (y1) *y1 = g_touch_y1;
+    g_touch_y0 = 0x7fffffff;
+    g_touch_y1 = 0;
+    return any;
+}
+
 /* 高速な整数除算のための固定小数点計算 */
 #define FIXED_SHIFT 16
 #define FIXED_ONE (1 << FIXED_SHIFT)
@@ -210,7 +231,8 @@ void NativeSprite_DrawFast(const NativeSprite *sprite, int x, int y)
     
     if (width <= 0 || height <= 0)
         return;
-    
+    touch_rows(dst_y, dst_y + height);
+
     /* 描画 */
     uint16_t *dst = g_framebuffer.buffer + dst_y * (g_framebuffer.pitch / 2) + dst_x;
     const uint16_t *src = sprite->pixels + src_y * sprite->width + src_x;
@@ -267,7 +289,8 @@ void NativeSprite_DrawScaled(const NativeSprite *sprite, int x, int y,
     
     if (clip_w <= 0 || clip_h <= 0)
         return;
-    
+    touch_rows(y, y + clip_h);
+
     /* 固定小数点計算 */
     int src_step_x = (int)((sprite->width << FIXED_SHIFT) / dst_width);
     int src_step_y = (int)((sprite->height << FIXED_SHIFT) / dst_height);
@@ -341,6 +364,7 @@ void NativeSprite_DrawRotated(const NativeSprite *sprite, int x, int y,
     
     if (min_x > max_x || min_y > max_y)
         return;
+    touch_rows(min_y, max_y + 1);
     
     /* 逆変換で描画 */
     uint16_t *dst = g_framebuffer.buffer + min_y * (g_framebuffer.pitch / 2) + min_x;
@@ -415,11 +439,18 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
     float cos_a = cosf(angle);
     float sin_a = sinf(angle);
     
-    /* スケールと回転の組み合わせ */
-    float m00 = cos_a * scale_x * (flip_x ? -1.0f : 1.0f);
-    float m01 = -sin_a * scale_x * (flip_x ? -1.0f : 1.0f);
-    float m10 = sin_a * scale_y * (flip_y ? -1.0f : 1.0f);
-    float m11 = cos_a * scale_y * (flip_y ? -1.0f : 1.0f);
+    /* スケールと回転の組み合わせ: M = R(θ) · S · F
+     * 反転と拡縮はスプライト自身の座標系で先にかけ、そのあと回転する。
+     * 以前は回転後の画面軸で拡縮・反転していた (M = F · S · R) ため、
+     *   - X/Y で倍率が違うと、回転させたときにスプライトがせん断されて歪む
+     *   - 反転したスプライトが逆向きに回る
+     * という問題があった。等倍・反転なしなら両者は同じ結果になる。 */
+    float fsx = scale_x * (flip_x ? -1.0f : 1.0f);
+    float fsy = scale_y * (flip_y ? -1.0f : 1.0f);
+    float m00 = cos_a * fsx;
+    float m01 = -sin_a * fsy;
+    float m10 = sin_a * fsx;
+    float m11 = cos_a * fsy;
     
     /* バウンディングボックス計算 */
     int corners[4][2];
@@ -448,6 +479,7 @@ void NativeSprite_Draw(const NativeSprite *sprite, const SpriteDrawParams *param
     
     if (min_x > max_x || min_y > max_y)
         return;
+    touch_rows(min_y, max_y + 1);
     
     /* 逆変換行列 */
     float det = m00 * m11 - m01 * m10;

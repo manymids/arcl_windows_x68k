@@ -22,6 +22,26 @@ static int g_vp_x0, g_vp_y0, g_vp_x1, g_vp_y1;
 static uint32_t g_poly_count;
 static uint32_t g_pixel_count;
 
+/* 書き換えた行範囲 [g_touch_y0, g_touch_y1)。nspr と同じく、ScrBuf の
+ * 描き直されない行に前フレームの絵が残らないよう windraw.c が dirty にする。 */
+static int g_touch_y0 = 0x7fffffff, g_touch_y1 = 0;
+
+static inline void touch_rows(int y0, int y1)
+{
+    if (y0 < g_touch_y0) g_touch_y0 = y0;
+    if (y1 > g_touch_y1) g_touch_y1 = y1;
+}
+
+int Native3D_TakeTouchedRows(int *y0, int *y1)
+{
+    int any = g_touch_y1 > g_touch_y0;
+    if (y0) *y0 = g_touch_y0;
+    if (y1) *y1 = g_touch_y1;
+    g_touch_y0 = 0x7fffffff;
+    g_touch_y1 = 0;
+    return any;
+}
+
 /* Z バッファ。深度キーは「大きいほど手前」なので、クリアは 0。
  * ScrBuf と同じ 800x600 を上限に固定確保し、行の刻みも 800 に固定する
  * (フレームバッファの pitch と同じ理由で、可変にすると行がずれる)。 */
@@ -116,6 +136,21 @@ void Native3D_SetViewport(int x, int y, int w, int h)
     g_vp_y1 = (y1 > y) ? y1 : y;
 }
 
+void Native3D_ClearZ(void)
+{
+    int y, w;
+
+    if (g_vp_x0 >= ZBUF_W)
+        return;
+    w = g_vp_x1 - g_vp_x0;
+    if (g_vp_x0 + w > ZBUF_W)
+        w = ZBUF_W - g_vp_x0;
+    if (w <= 0)
+        return;
+    for (y = g_vp_y0; y < g_vp_y1 && y < ZBUF_H; y++)
+        memset(&g_zbuf[y * ZBUF_W + g_vp_x0], 0, (size_t)w * 2);
+}
+
 void Native3D_Clear(uint16_t color)
 {
     int y, x;
@@ -123,19 +158,15 @@ void Native3D_Clear(uint16_t color)
     if (!g_fb.buffer)
         return;
 
+    if (g_vp_x1 > g_vp_x0)
+        touch_rows(g_vp_y0, g_vp_y1);
     for (y = g_vp_y0; y < g_vp_y1; y++) {
         uint16_t *p = row_ptr(y) + g_vp_x0;
         for (x = g_vp_x0; x < g_vp_x1; x++)
             *p++ = color;
-        if (g_z_enable && y < ZBUF_H) {
-            int w = g_vp_x1 - g_vp_x0;
-            if (g_vp_x0 < ZBUF_W) {
-                if (g_vp_x0 + w > ZBUF_W)
-                    w = ZBUF_W - g_vp_x0;
-                memset(&g_zbuf[y * ZBUF_W + g_vp_x0], 0, (size_t)w * 2);
-            }
-        }
     }
+    if (g_z_enable)
+        Native3D_ClearZ();
 }
 
 /*
@@ -168,6 +199,7 @@ static void fill_span(int y, int x0, int x1, int32_t iz0, int32_t iz1,
     ztest  = g_z_enable && !(flags & N3D_PF_NOZTEST) && y < ZBUF_H;
     zwrite = ztest && !(flags & N3D_PF_NOZWRITE);
 
+    touch_rows(y, y + 1);
     p = row_ptr(y) + x0;
     z = &g_zbuf[y * ZBUF_W + x0];
     n = x1 - x0;
@@ -231,6 +263,7 @@ void Native3D_DrawLine(int x0, int y0, int x1, int y1,
         x0 = (int)(ax + t0 * vx); y0 = (int)(ay + t0 * vy);
         x1 = (int)(ax + t1 * vx); y1 = (int)(ay + t1 * vy);
     }
+    touch_rows(y0 < y1 ? y0 : y1, (y0 < y1 ? y1 : y0) + 1);
 
     dx = abs(x1 - x0);
     dy = -abs(y1 - y0);
@@ -590,6 +623,10 @@ int Native3D_ModelSet(int id, int nverts, int nfaces,
 
     if (!model_ok(id) || nverts <= 0 || nfaces <= 0 || !verts || !faces)
         return 0;
+    /* 上限を超えるモデルは描画時に黙って捨てられ、セーブステートにも入らない
+     * ので、取り込み時に拒否する。 */
+    if (nverts > N3D_MAX_MODEL_VERTS || nfaces > N3D_MAX_MODEL_FACES)
+        return 0;
 
     /* 面が指す頂点番号が範囲内かを取り込み時に確かめる。
      * ここを通さないと、壊れたモデルが毎フレーム範囲外読みになる。 */
@@ -619,8 +656,6 @@ int Native3D_ModelSet(int id, int nverts, int nfaces,
 }
 
 /* --- 変換と投影 --------------------------------------------------------- */
-
-#define N3D_MAX_MODEL_VERTS 1024
 
 typedef struct {
     int32_t cx, cy, cz;  /* カメラ空間 (Q16.16) */
@@ -922,8 +957,15 @@ int Native3D_BuildModelPolys(int model_id, const N3DMat *model_mat,
                 lum = g_ambient;
             } else {
                 nx /= nl; ny /= nl; nz /= nl;
-                /* カメラは +Z を向く。見えている面の法線が -Z 側を向くように揃える。*/
-                if (nz > 0.0) { nx = -nx; ny = -ny; nz = -nz; }
+                /* 見えている側に法線を揃える。カメラ (原点) から面上の点 cv[0] へ
+                 * 向かうベクトルと法線の内積が正なら、法線はカメラの反対側を
+                 * 向いているので反転する。nz の符号で決めると、透視投影で画面端に
+                 * ある表向きの面 (視線が斜めに当たる面) が逆向きと判定され、
+                 * カメラを回したときに明暗が反転してちらつく。 */
+                if (nx * (double)cv[0].x + ny * (double)cv[0].y +
+                    nz * (double)cv[0].z > 0.0) {
+                    nx = -nx; ny = -ny; nz = -nz;
+                }
                 d = -(nx * g_light[0] + ny * g_light[1] + nz * g_light[2]);
                 if (d < 0.0) d = 0.0;
                 lum = g_ambient + (int)((255 - g_ambient) * d);
@@ -1062,4 +1104,176 @@ void Native3D_ResetGeometry(void)
 
     for (i = 0; i < N3D_MAX_MODELS; i++)
         Native3D_ModelFree(i);
+}
+
+/* ---------------------------------------------------------------------- *
+ * セーブステート用のジオメトリ状態
+ *
+ * 行列レジスタやモデルはゲストのコマンドで変わるエミュレート状態なので、
+ * 保存しないとロード後に描けなくなる (モデルは普通起動時に 1 度しか送られない)。
+ * また runahead/rewind で巻き戻したあと、MAT_MUL で積み上げる行列が「未来」の
+ * 値から計算されてずれる。
+ * 並びはホストのネイティブ表現 (他の SFARRAY と同じ扱い)。
+ * ---------------------------------------------------------------------- */
+
+typedef struct {
+    uint8_t *p;
+    uint8_t *end;
+    int      ok;
+} GeomW;
+
+typedef struct {
+    const uint8_t *p;
+    const uint8_t *end;
+    int            ok;
+} GeomR;
+
+static void gw_put(GeomW *w, const void *v, size_t n)
+{
+    if (!w->ok || (size_t)(w->end - w->p) < n) {
+        w->ok = 0;
+        return;
+    }
+    memcpy(w->p, v, n);
+    w->p += n;
+}
+
+static void gw_i32(GeomW *w, int32_t v) { gw_put(w, &v, sizeof(v)); }
+
+static void gr_get(GeomR *r, void *v, size_t n)
+{
+    if (!r->ok || (size_t)(r->end - r->p) < n) {
+        r->ok = 0;
+        memset(v, 0, n);
+        return;
+    }
+    memcpy(v, r->p, n);
+    r->p += n;
+}
+
+static int32_t gr_i32(GeomR *r) { int32_t v; gr_get(r, &v, sizeof(v)); return v; }
+
+void Native3D_SaveGeometry(uint8_t *buf, size_t size)
+{
+    GeomW w;
+    int i;
+
+    if (!buf || size < 4)
+        return;
+    memset(buf, 0, size);   /* 未使用部分を 0 にしてステートを決定的にする */
+    w.p = buf;
+    w.end = buf + size;
+    w.ok = 1;
+
+    gw_i32(&w, (int32_t)N3D_GEOM_STATE_MAGIC);
+    gw_put(&w, g_mat, sizeof(g_mat));
+    gw_i32(&w, g_view_slot);
+    gw_i32(&w, g_proj_cx);
+    gw_i32(&w, g_proj_cy);
+    gw_i32(&w, g_proj_dist);
+    gw_i32(&w, g_proj_near);
+    gw_put(&w, g_light, sizeof(g_light));
+    gw_i32(&w, g_ambient);
+    gw_i32(&w, g_fog_color);
+    gw_i32(&w, g_fog_near);
+    gw_i32(&w, g_fog_far);
+    gw_i32(&w, g_z_enable);
+    gw_i32(&w, g_vp_x0);
+    gw_i32(&w, g_vp_y0);
+    gw_i32(&w, g_vp_x1);
+    gw_i32(&w, g_vp_y1);
+
+    for (i = 0; i < N3D_MAX_MODELS; i++) {
+        const N3DModelSlot *s = &g_models[i];
+        int used = Native3D_ModelExists(i);
+        gw_i32(&w, used ? s->nverts : 0);
+        gw_i32(&w, used ? s->nfaces : 0);
+        gw_i32(&w, used ? s->radius : 0);
+        gw_i32(&w, used ? s->flags : 0);
+        if (used) {
+            gw_put(&w, s->verts, sizeof(N3DModelVert) * (size_t)s->nverts);
+            gw_put(&w, s->faces, sizeof(N3DFace) * (size_t)s->nfaces);
+        }
+    }
+
+    if (!w.ok) {
+        /* 起こらないはず (大きさは最悪ケースで確保)。中途半端な内容は残さない。 */
+        memset(buf, 0, size);
+        fprintf(stderr, "[N3D] savestate: geometry does not fit in %u bytes\n",
+                (unsigned)size);
+    }
+}
+
+int Native3D_LoadGeometry(const uint8_t *buf, size_t size)
+{
+    GeomR r;
+    N3DMat mat[N3D_MAT_SLOTS];
+    double light[3];
+    int32_t view, cx, cy, dist, nearv, amb, fogc, fogn, fogf, zen, x0, y0, x1, y1;
+    int i;
+
+    if (!buf || size < 4)
+        return 0;
+    r.p = buf;
+    r.end = buf + size;
+    r.ok = 1;
+
+    if ((uint32_t)gr_i32(&r) != N3D_GEOM_STATE_MAGIC)
+        return 0;
+
+    gr_get(&r, mat, sizeof(mat));
+    view  = gr_i32(&r);
+    cx    = gr_i32(&r);
+    cy    = gr_i32(&r);
+    dist  = gr_i32(&r);
+    nearv = gr_i32(&r);
+    gr_get(&r, light, sizeof(light));
+    amb   = gr_i32(&r);
+    fogc  = gr_i32(&r);
+    fogn  = gr_i32(&r);
+    fogf  = gr_i32(&r);
+    zen   = gr_i32(&r);
+    x0    = gr_i32(&r);
+    y0    = gr_i32(&r);
+    x1    = gr_i32(&r);
+    y1    = gr_i32(&r);
+    if (!r.ok)
+        return 0;
+
+    for (i = 0; i < N3D_MAX_MODELS; i++)
+        Native3D_ModelFree(i);
+
+    memcpy(g_mat, mat, sizeof(g_mat));
+    g_view_slot = mat_ok(view) ? view : 0;
+    Native3D_SetProjection(cx, cy, (uint16_t)dist, nearv);
+    if (light[0] == light[0] && light[1] == light[1] && light[2] == light[2]) {
+        g_light[0] = light[0];
+        g_light[1] = light[1];
+        g_light[2] = light[2];
+    }
+    g_ambient = (amb >= 0 && amb <= 255) ? amb : 80;
+    Native3D_SetFog((uint16_t)fogc, fogn, fogf);
+    g_z_enable = zen ? 1 : 0;
+    Native3D_SetViewport(x0, y0, x1 - x0, y1 - y0);
+
+    for (i = 0; i < N3D_MAX_MODELS && r.ok; i++) {
+        int32_t nv = gr_i32(&r), nf = gr_i32(&r);
+        int32_t radius = gr_i32(&r), flags = gr_i32(&r);
+        size_t vb, fb;
+
+        if (nv == 0 && nf == 0)
+            continue;
+        if (nv <= 0 || nv > N3D_MAX_MODEL_VERTS || nf <= 0 || nf > N3D_MAX_MODEL_FACES)
+            break;   /* 壊れている。以降は読まない */
+        vb = sizeof(N3DModelVert) * (size_t)nv;
+        fb = sizeof(N3DFace) * (size_t)nf;
+        if ((size_t)(r.end - r.p) < vb + fb)
+            break;
+        /* 頂点番号などの検査は ModelSet が行う */
+        Native3D_ModelSet(i, nv, nf, (const N3DModelVert *)(const void *)r.p,
+                          (const N3DFace *)(const void *)(r.p + vb),
+                          (int16_t)radius, (uint16_t)flags);
+        r.p += vb + fb;
+    }
+    return 1;
 }

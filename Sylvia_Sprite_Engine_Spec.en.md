@@ -106,7 +106,7 @@
 | `0x029` | *(reserved)* | 8-bit | - | `0x00` | Unused |
 | `0x02A` | `REG_BLEND_MODE` | 8-bit | R/W | `0x00` | Compositing mode (0=normal, 1=additive, 2=subtractive, 3=multiplicative; out-of-range is 0) |
 | `0x02B` | *(reserved)* | 8-bit | - | `0x00` | Unused |
-| `0x02C` | `REG_STATUS` | 8-bit | R (read-only) | `0x00` | bit0: the last CREATEd slot exists, bit1: renderer busy (FPGA extension) |
+| `0x02C` | `REG_STATUS` | 8-bit | R (read-only) | `0x00` | bit0: the last CREATE succeeded and that slot exists (0 after a failed CREATE), bit1: renderer busy (FPGA extension) |
 
 > [!NOTE]
 > There is only **one set of registers, not one per slot**. Reading back `REG_DATA_WIDTH`, etc. only returns "the last value written," not the size of a specified slot.
@@ -122,7 +122,7 @@ Writing triggers processing, after which the corresponding bit is cleared. When 
 |---|---|---|---|
 | **bit 0** | `CTRL_CREATE_SPRITE` (0x01) | Create/reshape | Allocates a slot of `DATA_WIDTH`×`DATA_HEIGHT` (each 1–512) and sets `TRANSPARENT`. If an existing slot has a different size, it is recreated (kept as-is if the size is the same). Out-of-range sizes are ignored |
 | **bit 1** | `CTRL_DESTROY_SPRITE` (0x02) | Delete | Frees the slot |
-| **bit 2** | `CTRL_UPDATE_SPRITE` (0x04) | Pixel transfer | Copies **the data at that moment** from `DATA_ADDR` (`< 0xC00000`) into the slot (subsequent changes to RAM are not reflected). If `DATA_WIDTH`/`HEIGHT` differ from the slot, it is reshaped (preserving the transparent color) before the transfer |
+| **bit 2** | `CTRL_UPDATE_SPRITE` (0x04) | Pixel transfer | Copies **the data at that moment** from `DATA_ADDR` (an even address whose whole data, `width × height × 2` bytes, fits below `0xC00000`) into the slot (subsequent changes to RAM are not reflected). If `DATA_WIDTH`/`HEIGHT` differ from the slot, it is reshaped (preserving the transparent color) before the transfer |
 | **bit 3** | `CTRL_DRAW_SPRITE` (0x08) | Enqueue | Adds the current parameters to the queue (ignored if `FLAGS.enable=0`, the slot does not exist, or the queue is full (256)) |
 | **bit 4** | `CTRL_CLEAR_ALL` (0x10) | Clear all | Discards all slots, clears both the queue and the finalized queue, **resets all registers to 0**, and exits PRESENT mode |
 | **bit 5** | `CTRL_FLUSH_QUEUE` (0x20) | Draw queue | Draws the queue. **Normally does not need to be issued by the application** (executed automatically at the end of the frame; see §2.4) |
@@ -150,14 +150,14 @@ Fixed-point 8.8 format. `0x0100` = 1.0, `0x0200` = 2.0, `0x0080` = 0.5. `0x0000`
 The pivot for rotation/scaling (sprite-local coordinates, unsigned 16-bit). Normally `(width / 2, height / 2)`.
 
 #### (6) `REG_FLAGS` (offset `0x012`)
-- **bit 0 (`flip_x`)** / **bit 1 (`flip_y`)**: flipping. Flips about the center in the post-rotation coordinate system (see $F_x, F_y$ in §3.2).
+- **bit 0 (`flip_x`)** / **bit 1 (`flip_y`)**: flipping. Flips about the center in the sprite's own coordinate system, before scaling and rotation (see $F_x, F_y$ in §3.2). A flipped sprite rotates in the same direction as an unflipped one.
 - **bit 2 (`enable`)**: if `0`, `CTRL_DRAW_SPRITE` is ignored.
 
 #### (7) `REG_ALPHA` (offset `0x014`)
 - `0`: fully transparent (result is the unchanged background) / `1`–`254`: semi-transparent / `255`: fully opaque.
 
 #### (8) `REG_DATA_ADDR` (offset `0x018`, 24-bit big-endian)
-A real main-RAM address (`0x000000` to `0xBFFFFF`). An UPDATE specifying any other address does not transfer pixels. Data is big-endian RGB565, with row pitch = width × 2 bytes.
+A real main-RAM address (`0x000000` to `0xBFFFFF`). An UPDATE with an odd address, or whose data end (`DATA_ADDR + width × height × 2`) goes past `0xC00000`, does not transfer pixels (the slot content is unchanged). Data is big-endian RGB565, with row pitch = width × 2 bytes.
 
 #### (9) `REG_TRANSPARENT` (offset `0x020`)
 Color key (RGB565). **Recorded into the slot at CREATE time** (preserved on a reshape via UPDATE). Matching texels are not drawn.
@@ -166,7 +166,7 @@ Color key (RGB565). **Recorded into the slot at CREATE time** (preserved on a re
 Larger values are in front. The queue is sorted in ascending order (small→large) and drawn in that order. Ties keep registration order.
 
 > [!NOTE]
-> The struct comments in `native_sprite.h` say "smaller values are in front," but the actual behavior (ascending sort + sequential overwrite in `native_sprite_io.c`) is "larger values are in front." This specification follows the implemented behavior.
+> `native_sprite_io.c` stable-sorts the queue in ascending order and overwrites sequentially, so "larger values are in front" (the struct comment in `native_sprite.h` has been corrected to match).
 
 #### (11) `REG_BLEND_MODE` (offset `0x02A`)
 Composites the background pixel ($Dst$, the value in the composited frame buffer) and the sprite pixel ($Src$) per R/G/B channel (R,B: 5 bits, G: 6 bits). $Max$ is 31 for R,B and 63 for G. Division truncates toward zero.
@@ -194,6 +194,10 @@ In px68k, `CTRL_FLUSH_QUEUE` is automatically executed at the end of the emulato
 > - If the application explicitly issues **`CTRL_FLUSH_QUEUE` mid-frame**, px68k draws into `ScrBuf` at that moment (which may later be partially overwritten by emulator rendering of subsequent lines). On this hardware, that queue's content is **deferred to the end-of-frame draw of that same frame** (so it is always displayed on top).
 > - In PRESENT mode, issuing an explicit FLUSH causes px68k to draw the finalized queue twice (making translucency appear darker), but this hardware ignores it.
 
+- **Frames that are not displayed (frame skip)**: px68k does not run the end-of-frame draw at all. In non-PRESENT mode the queue is emptied, as FLUSH would do (it is just not drawn). In PRESENT mode nothing happens. If the queue were kept, the next displayed frame would also draw sprites at stale positions, and the 256-entry limit would drop new draws.
+- **No leftovers from the previous frame**: px68k draws sprites directly into the composited frame buffer (`ScrBuf`). The emulator does not redraw unchanged lines, so the lines a sprite was drawn on are marked for redraw (`TextDirtyLine`) in the next frame. This prevents trails and the repeated blending of translucent/additive sprites (getting stronger every frame). This hardware draws onto a fresh captured image every frame, so it does not need this.
+- **Save states**: registers, the queue, the finalized queue, PRESENT mode and slot pixels are saved. Pixels are saved as far as they fit in a fixed 2MB area; slots that do not fit keep only their size and transparent color, and are recreated on load as empty slots filled with the transparent color.
+
 ---
 
 ## 3. Affine transform algorithm & rendering path
@@ -217,11 +221,13 @@ flowchart TD
 
 The forward transform matrix $M$ (where $F_x, F_y = \pm 1$ represent flipping):
 
-$$M = \begin{pmatrix} \cos\theta \cdot S_x F_x & -\sin\theta \cdot S_x F_x \\ \sin\theta \cdot S_y F_y & \cos\theta \cdot S_y F_y \end{pmatrix}$$
+$$M = R(\theta) \cdot S \cdot F = \begin{pmatrix} \cos\theta \cdot S_x F_x & -\sin\theta \cdot S_y F_y \\ \sin\theta \cdot S_x F_x & \cos\theta \cdot S_y F_y \end{pmatrix}$$
 
-Since $\det M = S_x S_y F_x F_y$, the inverse matrix $M^{-1}$ is:
+Flip ($F$) and scale ($S$) are applied first in the sprite's own coordinate system, then rotation ($R$). Even when the X and Y scales differ, the sprite is not sheared when rotated.
 
-$$M^{-1} = \begin{pmatrix} A & B \\ C & D \end{pmatrix} = \begin{pmatrix} \frac{\cos\theta}{S_x} F_x & \frac{\sin\theta}{S_y} F_y \\ -\frac{\sin\theta}{S_x} F_x & \frac{\cos\theta}{S_y} F_y \end{pmatrix}$$
+Since $\det M = S_x S_y F_x F_y$, the inverse matrix $M^{-1} = F^{-1} S^{-1} R(-\theta)$ is:
+
+$$M^{-1} = \begin{pmatrix} A & B \\ C & D \end{pmatrix} = \begin{pmatrix} \frac{\cos\theta}{S_x} F_x & \frac{\sin\theta}{S_x} F_x \\ -\frac{\sin\theta}{S_y} F_y & \frac{\cos\theta}{S_y} F_y \end{pmatrix}$$
 
 Texture coordinates:
 
@@ -261,7 +267,7 @@ When px68k creates a slot, it allocates only the actual size via `malloc(width �
 | Allocation method | ARM software allocates from a free-list (e.g., best-fit). CREATE performs a new allocation; a reshape that changes size (CREATE/UPDATE) frees and reallocates (same as px68k's Destroy → Create) |
 | Timing of freeing | Regions freed by DESTROY or a reshape are **not reused while the FPGA might still be reading them**. They are returned to the free pool only after the frame currently being rendered (`STATUS.BUSY` = 1) finishes |
 | Handling fragmentation | If the total free space is sufficient but no contiguous region is available, in-use textures are compacted (moved) while the FPGA is not rendering, and then the allocation is retried. Since ARM rebuilds the descriptors from the slot table every frame, moving textures requires no change on the FPGA side |
-| On allocation failure | If compaction still cannot free enough space, the slot is not created, just as with a `malloc` failure in px68k. `REG_STATUS` bit0 (the last CREATEd slot exists) becomes 0 ([native_sprite_io.c](px68k-libretro/x68k/native_sprite_io.c)) |
+| On allocation failure | If compaction still cannot free enough space, the slot is not created, just as with a `malloc` failure in px68k. `REG_STATUS` bit0 (the last CREATE succeeded and that slot exists) becomes 0 ([native_sprite_io.c](px68k-libretro/x68k/native_sprite_io.c)) |
 | What the FPGA sees | Only the descriptor's `tex_base` (the DDR3 address of the texture start) and `tex_w`/`tex_h`. The allocation scheme has no effect on the FPGA circuit |
 
 The pool's default value of 32MB is provisional. Actual usage from the sprite tech demo and others under ARM software rendering in Phase 2 will be recorded and used to finalize this value.

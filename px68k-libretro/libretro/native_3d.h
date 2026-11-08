@@ -1,6 +1,7 @@
 #ifndef _NATIVE_3D_H
 #define _NATIVE_3D_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include "native_sprite.h"  /* FrameBuffer 型を共用 */
@@ -76,6 +77,8 @@ void Native3D_DrawLine(int x0, int y0, int x1, int y1,
 
 #define N3D_MAT_SLOTS   16
 #define N3D_MAX_MODELS  128
+#define N3D_MAX_MODEL_VERTS 1024   /* 1 モデルの頂点数の上限 */
+#define N3D_MAX_MODEL_FACES 1024   /* 1 モデルの面数の上限 */
 
 /* 3x4 行優先の Q16.16 アフィン行列。
  * p' = R*p + T で、m[0..2]=R の 1 行目, m[3]=T.x, m[4..6],m[7]=T.y, ... */
@@ -154,6 +157,22 @@ int Native3D_BuildModelPolys(int model_id, const N3DMat *model_mat,
 /* 行列・投影・モデルを初期状態へ戻す */
 void Native3D_ResetGeometry(void);
 
+/* 描画矩形の Z バッファだけを最遠 (0) にする */
+void Native3D_ClearZ(void);
+
+/* セーブステート用: 行列レジスタ・ビュー・投影・ライト・フォグ・Z 有効・
+ * 描画矩形・全モデルを固定長バッファへ書き出す / 復元する。
+ * 大きさは最悪ケース (全スロットが上限サイズのモデル) で固定。 */
+#define N3D_GEOM_STATE_HDR_SIZE 4096
+#define N3D_GEOM_STATE_SIZE \
+    (N3D_GEOM_STATE_HDR_SIZE + N3D_MAX_MODELS * \
+     (16 + N3D_MAX_MODEL_VERTS * sizeof(N3DModelVert) + \
+      N3D_MAX_MODEL_FACES * sizeof(N3DFace)))
+#define N3D_GEOM_STATE_MAGIC 0x3147334eu   /* 'N3G1' (LE) */
+void Native3D_SaveGeometry(uint8_t *buf, size_t size);
+/* 0 = 先頭に magic が無い (保存されていない) ので何もしなかった */
+int  Native3D_LoadGeometry(const uint8_t *buf, size_t size);
+
 /* ------------------------------------------------------------------ *
  * 観測用（ARCL の x68k_n3d ツールが読む）
  * ------------------------------------------------------------------ */
@@ -192,6 +211,10 @@ void Native3DIO_Tick(double fps);
 void Native3DIO_GetPerfState(N3DPerfState *out);
 int Native3D_BuildBoundsPolys(int id, const N3DMat *model_mat,
                              N3DPoly *out, int capacity);
+
+/* 前回呼び出し以降に書き換えた行範囲 [*y0, *y1) を返してリセットする。
+ * 何も描いていなければ 0 を返す。 */
+int Native3D_TakeTouchedRows(int *y0, int *y1);
 
 /* 直前の Flush で実際に塗った面数・画素数（性能計測用） */
 uint32_t Native3D_GetPolyCount(void);

@@ -54,7 +54,7 @@
 | Render target | The same `ScrBuf` used by the native sprites. Pitch is fixed at `FULLSCREEN_WIDTH × 2` | [w:118-120] [w:398-399] [h:53-55] |
 | End-of-frame drawing | `Native3DIO_FlushQueue()` is called **before** the native sprite flush (3D is drawn behind, sprites in front) | [w:405-410] [io:905-909] |
 | Time advancement | `Native3DIO_Tick(FRAMERATE)` advances the emulated time by one frame, every frame | [lr:2481-2482] [io:184-188] |
-| Save state | Registers, both queues, and time are saved | [lr:1660-1661] [io:917-934] |
+| Save state | Registers, both queues, time, and the geometry (matrix registers, view-matrix slot, projection, light, fog, Z-enable, draw rectangle, and all models) are saved. The Z-buffer is not saved because it is cleared before every frame is drawn | [lr:1660-1661] [io:917-934] |
 | Enablement | Only active when built with `USE_NATIVE_3D_IO` | [bg:33] [w:45] |
 
 ### 2.1 Layer order
@@ -203,8 +203,10 @@ A 3×4, row-major matrix, as 12 Q16.16 values. `m[0..2]` is the first row of the
 | `PRESENT` | Copies the queue into the finalized frame and enters PRESENT mode. The queue's polygons are discarded (the draw rectangle is kept) | [io:703-719] |
 | `FLUSH` (end of frame) | If in PRESENT mode, draws the finalized frame (**does not clear it**; the same image is redrawn every frame until the next PRESENT). If not in PRESENT mode, draws the queue currently being assembled, then empties it | [io:749-759] |
 
+- A frame that is not displayed (frame skip) gets no FLUSH. In non-PRESENT mode the queue is emptied, as FLUSH would do (it is just not drawn).
+- Lines that were drawn are redrawn by the emulator in the next frame (`TextDirtyLine`). N3D draws directly into the composited `ScrBuf`, so without this the previous frame's image would remain on unchanged lines.
 - Reason for using PRESENT: to prevent the screen from flashing black when an empty queue gets drawn due to a mismatch between the game loop and the display frame. The same idea as the native sprite engine's `CTRL_PRESENT`. [io:153-157] [g:163-164]
-- Order of the actual rendering (`draw_frame`): set the draw rectangle and Z-enable → reset counters to 0 → clear → draw polygons in queue order → finally draw bounding-box lines (for debugging) → update `POLY_COUNT`/`PIXEL_COUNT`. A frame with neither a clear nor polygons does nothing. [io:721-747]
+- Order of the actual rendering (`draw_frame`): set the draw rectangle and Z-enable → reset counters to 0 → clear (even in a frame without CLEAR, the Z-buffer of the draw rectangle is cleared when Z is enabled) → draw polygons in queue order → finally draw bounding-box lines (for debugging) → update `POLY_COUNT`/`PIXEL_COUNT`. A frame with neither a clear nor polygons does nothing. [io:721-747]
 - Drawing follows queue order exactly. There is no reordering (Z-sort); front/back relationships are resolved by the Z-buffer. [io:737-743]
 
 ## 7. Geometry processing
@@ -233,7 +235,7 @@ The rotation and translation parts of matrices use Q16.16; model vertices are in
 
 ### 7.6 Lighting (per-face flat shading)
 - Emissive faces (`fflags` bit0) have brightness 255. [r:904-905]
-- Otherwise: a normal is built from the cross product of camera-space vertices 0–2 (the model's own normal is not used), oriented to face the camera. `d = −(n · L)` is clamped to ≥ 0, and `brightness = ambient + (255 − ambient) × d` (capped at 255). Computed in double-precision floating point. [r:906-928]
+- Otherwise: a normal is built from the cross product of camera-space vertices 0–2 (the model's own normal is not used), oriented toward the visible side: it is flipped if its dot product with the vector from the camera (origin) to vertex 0 is positive (the sign of `nz` is not used, because under perspective a front-facing face near the screen edge can still have `nz > 0`). `d = −(n · L)` is clamped to ≥ 0, and `brightness = ambient + (255 − ambient) × d` (capped at 255). Computed in double-precision floating point. [r:906-928]
 - Color: the face color is used when `COLOR_MOD = 0xFFFF`; otherwise the `COLOR_MOD` color is used. Each R/G/B component is then multiplied by `brightness / 255`. [r:930-932, 685-691]
 
 ### 7.7 Fog (per face)
@@ -246,7 +248,8 @@ A polygon's flags = common parameters / item flags | face-additive | face-wirefr
 
 ### 8.1 Draw rectangle and clearing
 - The draw rectangle is clamped to lie within the frame buffer. Not a single pixel is written outside this rectangle. [r:103-117] [h:57-58]
-- Clearing fills the draw rectangle with the clear color, and, if Z is enabled, sets the Z-buffer over the same range to 0 (furthest). [r:119-139]
+- Clearing fills the draw rectangle with the clear color, and, if Z is enabled, sets the Z-buffer over the same range to 0 (furthest).
+- Even in a frame without CLEAR, if Z is enabled the Z-buffer of the draw rectangle is set to 0 before drawing (the color is not filled). Otherwise depths left from the previous frame would make objects that moved further away, and redraws of an already presented frame, fail the Z test. [r:119-139]
 - The Z-buffer is a fixed 800×600 allocation of 16-bit values (the row stride is also fixed at 800). [r:25-30]
 
 ### 8.2 Polygon fill
@@ -280,7 +283,7 @@ All division truncates toward zero.
 | :--- | :--- | :--- |
 | Polygons per frame (queue) | 2048 | [io:137] |
 | Number of models | 128 (numbers 0–127) | [h:78] |
-| Vertices / faces per model | 1024 / 1024 | [io:387-388] [r:619] |
+| Vertices / faces per model | 1024 / 1024 (`N3D_MAX_MODEL_VERTS` / `N3D_MAX_MODEL_FACES`; larger models are rejected) | [io:387-388] [r:619] |
 | Matrix slots | 16 | [h:77] |
 | Vertices per polygon (after clipping) | 8 | [h:23-24] |
 | Points for XFORM_POINTS | 2048 | [io:131] |
