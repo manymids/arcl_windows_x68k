@@ -89,6 +89,26 @@ static int handle_registers(arcl_l2_t *l2, char *result_json, size_t result_size
     return 1;
 }
 
+/* 12.4: required `address`: integer, or hex string with 0x/$/h. */
+static int get_address(const char *request_json, uint32_t *address, char *error_message, size_t error_size)
+{
+    int r = mcp_json_get_hex_or_int_any(request_json, "address", address);
+    if (r == 0)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "missing required field 'address' (integer, or hex string like \"0x1000\", \"$1000\", \"1000h\")");
+        return 0;
+    }
+    if (r < 0)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "address must be an integer 0..0xffffffff or a hex string with a 0x/$ prefix or h suffix; "
+            "a bare string like \"1000\" is ambiguous and refused");
+        return 0;
+    }
+    return 1;
+}
+
 static int handle_write_registers(arcl_l2_t *l2, const char *request_json,
                                    char *result_json, size_t result_size,
                                    char *error_message, size_t error_size)
@@ -100,7 +120,17 @@ static int handle_write_registers(arcl_l2_t *l2, const char *request_json,
     int have_value[REG_FIELD_COUNT];
 
     for (i = 0; i < REG_FIELD_COUNT; i++)
+    {
         have_value[i] = mcp_json_get_hex_or_int_any(request_json, REG_FIELDS[i].name, &values[i]);
+        if (have_value[i] < 0)
+        {
+            char msg[200];
+            snprintf(msg, sizeof(msg), "register '%s' must be an integer or a hex string with a 0x/$ prefix or "
+                     "h suffix (a bare string like \"1000\" is ambiguous)", REG_FIELDS[i].name);
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", msg);
+            return 0;
+        }
+    }
 
     mcp_json_appendf(result_json, result_size, &used, "{");
     /* Held across both the writes and the read-back so the response
@@ -138,11 +168,8 @@ static int handle_read_mem(arcl_l2_t *l2, const char *request_json,
     char *hexbuf;
     size_t i, used;
 
-    if (!mcp_json_get_hex_or_int_any(request_json, "address", &address))
-    {
-        mcp_json_set_error(error_message, error_size, "missing required field 'address' (integer or hex string)");
+    if (!get_address(request_json, &address, error_message, error_size))
         return 0;
-    }
     if (!mcp_json_get_long_any(request_json, "length", &length))
         length = 16;
     if (length < 1 || length > ARCL_READ_MEM_MAX)
@@ -154,7 +181,7 @@ static int handle_read_mem(arcl_l2_t *l2, const char *request_json,
     hexbuf = (char *)malloc((size_t)length * 2 + 1);
     if (!hexbuf)
     {
-        mcp_json_set_error(error_message, error_size, "out of memory");
+        mcp_json_set_error_code(error_message, error_size, "internal", "out of memory");
         return 0;
     }
     arcl_control_lock(l2->control); /* cpu_readmem24() isn't self-synchronized against arcl_resume */
@@ -164,7 +191,7 @@ static int handle_read_mem(arcl_l2_t *l2, const char *request_json,
         snprintf(hexbuf + i * 2, 3, "%02x", v);
     }
     arcl_control_unlock(l2->control);
-    used = (size_t)snprintf(result_json, result_size, "{\"address\":\"0x%x\",\"length\":%ld,\"data\":\"%s\"",
+    used = (size_t)snprintf(result_json, result_size, "{\"address\":\"0x%06x\",\"length\":%ld,\"data\":\"%s\"",
                              (unsigned)address, length, hexbuf);
     free(hexbuf);
     arcl_control_append_status(l2->control, result_json, result_size, used, -1);
@@ -179,14 +206,13 @@ static int handle_write_mem(arcl_l2_t *l2, const char *request_json,
     char hexdata[ARCL_WRITE_MEM_MAX_BYTES * 2 + 1];
     size_t hexlen, nbytes, i, used;
 
-    if (!mcp_json_get_hex_or_int_any(request_json, "address", &address))
-    {
-        mcp_json_set_error(error_message, error_size, "missing required field 'address' (integer or hex string)");
+    if (!get_address(request_json, &address, error_message, error_size))
         return 0;
-    }
-    if (!mcp_json_get_string_any(request_json, "data", hexdata, sizeof(hexdata)))
+    if (!mcp_json_get_string_any(request_json, "data", hexdata, sizeof(hexdata)) &&
+        !mcp_json_get_string_any(request_json, "data_hex", hexdata, sizeof(hexdata))) /* deprecated name */
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'data' (hex bytes, e.g. \"deadbeef\")");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "missing required string field 'data' (hex bytes, e.g. \"deadbeef\", at most 8192 bytes)");
         return 0;
     }
     hexlen = strlen(hexdata);
@@ -213,7 +239,7 @@ static int handle_write_mem(arcl_l2_t *l2, const char *request_json,
         cpu_writemem24(address + (uint32_t)i, (uint32_t)byte);
     }
     arcl_control_unlock(l2->control);
-    used = (size_t)snprintf(result_json, result_size, "{\"address\":\"0x%x\",\"length\":%zu",
+    used = (size_t)snprintf(result_json, result_size, "{\"address\":\"0x%06x\",\"length\":%zu",
                              (unsigned)address, nbytes);
     arcl_control_append_status(l2->control, result_json, result_size, used, -1);
     return 1;
@@ -251,11 +277,8 @@ static int handle_breakpoint(arcl_l2_t *l2, const char *request_json,
             mcp_json_set_error(error_message, error_size, "'type' must be exec, read, write, or access");
             return 0;
         }
-        if (!mcp_json_get_hex_or_int_any(request_json, "address", &address))
-        {
-            mcp_json_set_error(error_message, error_size, "add requires field 'address' (integer or hex string)");
+        if (!get_address(request_json, &address, error_message, error_size))
             return 0;
-        }
         if (!mcp_json_get_long_any(request_json, "length", &length))
             length = 1;
         if (length < 1 || length > 0x1000000L)
@@ -266,7 +289,7 @@ static int handle_breakpoint(arcl_l2_t *l2, const char *request_json,
         id = arcl_watchpoint_add(type, address, (uint32_t)length);
         if (id < 0)
         {
-            mcp_json_set_error(error_message, error_size, "breakpoint table is full (max 8 - remove or clear one first)");
+            mcp_json_set_error_code(error_message, error_size, "limit_exceeded", "breakpoint table is full (max 8 - remove or clear one first)");
             return 0;
         }
         used = (size_t)snprintf(result_json, result_size,
@@ -278,23 +301,16 @@ static int handle_breakpoint(arcl_l2_t *l2, const char *request_json,
 
     if (strcmp(action, "remove") == 0)
     {
-        /* Request field is "bp_id", not "id" - historically because
-         * mcp_json_get_long_any() scanned the whole raw JSON-RPC line
-         * (mcp_server.c passed it through unparsed), and every request
-         * already had its own top-level "id" (the JSON-RPC message id).
-         * mcp_server.c now scopes tool handlers to just params.arguments,
-         * so a plain "id" argument would no longer collide - but "bp_id"
-         * is kept as-is since it's already the documented field name
-         * (main.c's tool schema) and existing callers depend on it. */
+        /* 12.10: `id`; the old name `bp_id` is still accepted. */
         long id;
-        if (!mcp_json_get_long_any(request_json, "bp_id", &id))
+        if (!mcp_json_get_long_any(request_json, "id", &id) && !mcp_json_get_long_any(request_json, "bp_id", &id))
         {
-            mcp_json_set_error(error_message, error_size, "remove requires integer field 'bp_id'");
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "remove requires integer field 'id'");
             return 0;
         }
         if (arcl_watchpoint_remove((int)id) != 0)
         {
-            mcp_json_set_error(error_message, error_size, "no breakpoint with that id");
+            mcp_json_set_error_code(error_message, error_size, "not_found", "no breakpoint with that id");
             return 0;
         }
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"remove\",\"id\":%ld", id);
@@ -378,11 +394,8 @@ static int handle_disasm(arcl_l2_t *l2, const char *request_json,
     long count, i;
     size_t used;
 
-    if (!mcp_json_get_hex_or_int_any(request_json, "address", &address))
-    {
-        mcp_json_set_error(error_message, error_size, "missing required field 'address' (integer or hex string)");
+    if (!get_address(request_json, &address, error_message, error_size))
         return 0;
-    }
     if (!mcp_json_get_long_any(request_json, "count", &count))
         count = 8;
     if (count < 1 || count > 256)
@@ -456,15 +469,8 @@ int arcl_l2_call(const char *name, const char *request_json, void *userdata,
         return handle_stack(l2, request_json, result_json, result_size, error_message, error_size);
     if (strcmp(name, "arcl_disasm") == 0)
         return handle_disasm(l2, request_json, result_json, result_size, error_message, error_size);
-    if (strcmp(name, "arcl_step") == 0)
-    {
-        mcp_json_set_error(error_message, error_size,
-                    "not supported: the C68K backend this project uses cannot stop mid-instruction, only "
-                    "between frames (x68k_mcp.md 6.3) - use arcl_run with frames=1, or an exec breakpoint "
-                    "via arcl_breakpoint with arcl_run's until_break, instead of per-instruction stepping");
-        return 0;
-    }
-
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+    /* arcl_step is not offered (12.10): the C68K backend cannot stop
+     * mid-instruction, only between frames (x68k_mcp.md 6.3). */
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown L2 tool");
     return 0;
 }

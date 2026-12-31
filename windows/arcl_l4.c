@@ -89,18 +89,11 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         return 1;
     }
 
-    /* Request field is "snapshot_name", not "name" - historically because
-     * every tools/call request already has params.name = the tool name
-     * itself ("arcl_snapshot"), and mcp_json_get_string_any() scanned the
-     * whole raw JSON-RPC line (mcp_server.c passed it through unparsed),
-     * so a plain "name" argument would silently read the tool name instead.
-     * mcp_server.c now scopes tool handlers to just params.arguments, which
-     * removes that particular collision - but "snapshot_name" is kept as
-     * the field name since it's already documented (main.c's tool schema)
-     * and existing callers depend on it. */
-    if (!mcp_json_get_string_any(request_json, "snapshot_name", name, sizeof(name)))
+    /* `name` (spec 7.3); `snapshot_name` is the deprecated old name. */
+    if (!mcp_json_get_string_any(request_json, "name", name, sizeof(name)) &&
+        !mcp_json_get_string_any(request_json, "snapshot_name", name, sizeof(name)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'snapshot_name'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'name' (at most 63 bytes)");
         return 0;
     }
 
@@ -118,7 +111,7 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
                 if (!l4->slots[i].in_use) { s = &l4->slots[i]; break; }
             if (!s)
             {
-                mcp_json_set_error(error_message, error_size, "snapshot table is full (max 32) - delete one first");
+                mcp_json_set_error_code(error_message, error_size, "limit_exceeded", "snapshot table is full (max 32) - delete one first");
                 return 0;
             }
         }
@@ -127,13 +120,13 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         size = px68k_frontend_serialize_size();
         if (size == 0 || (s->size != size && !(s->data = (unsigned char *)realloc(s->data, size))))
         {
-            mcp_json_set_error(error_message, error_size, "failed to allocate snapshot buffer");
+            mcp_json_set_error_code(error_message, error_size, "internal", "failed to allocate snapshot buffer");
             return 0;
         }
         s->size = size;
         if (!px68k_frontend_serialize(s->data, s->size))
         {
-            mcp_json_set_error(error_message, error_size, "core failed to serialize state");
+            mcp_json_set_error_code(error_message, error_size, "internal", "core failed to serialize state");
             return 0;
         }
         arcl_control_get_status(l4->control, &frame, &running);
@@ -164,13 +157,13 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         char quoted_name[ARCL_SNAPSHOT_NAME_MAX + 8];
         if (!s)
         {
-            mcp_json_set_error(error_message, error_size, "no snapshot with that name");
+            mcp_json_set_error_code(error_message, error_size, "not_found", "no snapshot with that name");
             return 0;
         }
         arcl_control_run_frames(l4->control, 0);
         if (!px68k_frontend_unserialize(s->data, s->size))
         {
-            mcp_json_set_error(error_message, error_size, "core failed to restore state (incompatible snapshot?)");
+            mcp_json_set_error_code(error_message, error_size, "internal", "core failed to restore state (incompatible snapshot?)");
             return 0;
         }
         arcl_control_set_frame(l4->control, s->frame);
@@ -186,7 +179,7 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         char quoted_name[ARCL_SNAPSHOT_NAME_MAX + 8];
         if (!s)
         {
-            mcp_json_set_error(error_message, error_size, "no snapshot with that name");
+            mcp_json_set_error_code(error_message, error_size, "not_found", "no snapshot with that name");
             return 0;
         }
         free(s->data);
@@ -251,6 +244,6 @@ int arcl_l4_call(const char *name, const char *request_json, void *userdata,
         return 1;
     }
 
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown L4 tool");
     return 0;
 }

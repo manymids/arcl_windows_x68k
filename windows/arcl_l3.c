@@ -233,8 +233,17 @@ static int handle_vram(arcl_l3_t *l3, const char *request_json,
         mcp_json_set_error(error_message, error_size, "region must be gvram or tvram");
         return 0;
     }
-    if (!mcp_json_get_hex_or_int_any(request_json, "address", &address))
-        address = 0;
+    {
+        int r = mcp_json_get_hex_or_int_any(request_json, "address", &address);
+        if (r == 0)
+            address = 0;
+        else if (r < 0)
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument",
+                "address must be an integer or a hex string with a 0x/$ prefix or h suffix");
+            return 0;
+        }
+    }
     if (!mcp_json_get_long_any(request_json, "length", &length))
         length = 256;
     if (length < 1 || length > ARCL_VRAM_READ_MAX)
@@ -251,7 +260,7 @@ static int handle_vram(arcl_l3_t *l3, const char *request_json,
     hexbuf = (char *)malloc((size_t)length * 2 + 1);
     if (!hexbuf)
     {
-        mcp_json_set_error(error_message, error_size, "out of memory");
+        mcp_json_set_error_code(error_message, error_size, "internal", "out of memory");
         return 0;
     }
     arcl_control_lock(l3->control); /* reads GVRAM[]/TVRAM[] directly, not self-synchronized against arcl_resume */
@@ -481,6 +490,6 @@ int arcl_l3_call(const char *name, const char *request_json, void *userdata,
         return handle_n3d(l3, result_json, result_size);
 #endif
 
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown L3 tool");
     return 0;
 }

@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#include "arcl_paths.h"
 #include "frontend_core.h" /* px68k_frontend_set_key, for the RETURN keystroke */
 #include "libretro.h"      /* RETROK_RETURN */
 #include "mcp_json.h"
@@ -276,18 +277,23 @@ int arcl_l1_console_match(void *userdata, const char *text_match, char *matched_
     arcl_l1_t *l1 = (arcl_l1_t *)userdata;
     char full[ARCL_MAX_CONSOLE_COLS * ARCL_MAX_CONSOLE_ROWS * 3 + ARCL_MAX_CONSOLE_ROWS + 1];
     unsigned cols, rows;
-    const char *found;
+    const char *found, *last = NULL;
+    size_t mlen;
+    int count = 0;
 
     if (!l1 || !text_match || !*text_match)
         return 0;
+    mlen = strlen(text_match);
     decode_console_text(l1, full, sizeof(full), &cols, &rows);
-    found = strstr(full, text_match);
-    if (!found)
-        return 0;
-    if (matched_line && matched_line_size)
+    for (found = strstr(full, text_match); found; found = strstr(found + mlen, text_match))
     {
-        const char *line_start = found;
-        const char *line_end = strchr(found, '\n');
+        count++;
+        last = found;
+    }
+    if (last && matched_line && matched_line_size)
+    {
+        const char *line_start = last;
+        const char *line_end = strchr(last, '\n');
         size_t len;
         while (line_start > full && line_start[-1] != '\n')
             line_start--;
@@ -296,7 +302,37 @@ int arcl_l1_console_match(void *userdata, const char *text_match, char *matched_
         memcpy(matched_line, line_start, len);
         matched_line[len] = '\0';
     }
-    return 1;
+    return count;
+}
+
+/* Appends "\"lines\":[...],\"text\":\"...\"" for the decoded console text. */
+static void append_lines(char *out, size_t out_size, size_t *used, const char *text)
+{
+    const char *p = text;
+    int first = 1;
+    char *quoted_text = mcp_json_quote_alloc(text);
+    mcp_json_appendf(out, out_size, used, "\"lines\":[");
+    while (*p)
+    {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        char *line = (char *)malloc(len + 1);
+        char *quoted;
+        if (!line)
+            break;
+        memcpy(line, p, len);
+        line[len] = '\0';
+        quoted = mcp_json_quote_alloc(line);
+        mcp_json_appendf(out, out_size, used, "%s%s", first ? "" : ",", quoted ? quoted : "\"\"");
+        first = 0;
+        free(quoted);
+        free(line);
+        if (!nl)
+            break;
+        p = nl + 1;
+    }
+    mcp_json_appendf(out, out_size, used, "],\"text\":%s", quoted_text ? quoted_text : "\"\"");
+    free(quoted_text);
 }
 
 int arcl_l1_init(arcl_l1_t **out_l1, arcl_control_t *control, arcl_l0_t *l0)
@@ -326,24 +362,18 @@ static int handle_console_read(arcl_l1_t *l1, char *result_json, size_t result_s
                                 char *error_message, size_t error_size)
 {
     char text[ARCL_MAX_CONSOLE_COLS * ARCL_MAX_CONSOLE_ROWS * 3 + ARCL_MAX_CONSOLE_ROWS + 1];
-    char *quoted;
     unsigned cols, rows;
-    size_t len, used;
+    size_t used = 0;
 
+    (void)error_message;
+    (void)error_size;
     /* decode_console_text() reads TVRAM[]/CRTC regs directly, not
      * self-synchronized against arcl_resume. */
     arcl_control_lock(l1->control);
-    len = decode_console_text(l1, text, sizeof(text), &cols, &rows);
+    decode_console_text(l1, text, sizeof(text), &cols, &rows);
     arcl_control_unlock(l1->control);
-    quoted = (char *)malloc(len * 2 + 64);
-    if (!quoted)
-    {
-        mcp_json_set_error(error_message, error_size, "out of memory");
-        return 0;
-    }
-    mcp_json_write_quoted(text, quoted, len * 2 + 64);
-    used = (size_t)snprintf(result_json, result_size, "{\"cols\":%u,\"rows\":%u,\"text\":%s", cols, rows, quoted);
-    free(quoted);
+    mcp_json_appendf(result_json, result_size, &used, "{\"cols\":%u,\"rows\":%u,", cols, rows);
+    append_lines(result_json, result_size, &used, text);
     arcl_control_append_status(l1->control, result_json, result_size, used, -1);
     return 1;
 }
@@ -362,13 +392,26 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
     char before_line[256];
     char prompt[256];
     long total_frames = 0;
-    size_t used;
+    long typing_frames = 0;
+    size_t used = 0;
     int matched;
 
     if (!mcp_json_get_string_any(request_json, "command", command, sizeof(command)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'command'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'command' (at most 180 bytes)");
         return 0;
+    }
+    {
+        /* Typing only part of a command line would run something else:
+         * refuse the whole command when a character has no key. */
+        size_t bad = 0;
+        if (!arcl_l0_text_typeable(command, &bad))
+        {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "character at position %zu has no key on this keyboard; nothing was typed", bad);
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", msg);
+            return 0;
+        }
     }
 
     arcl_control_lock(l1->control); /* get_current_line() reads TVRAM[] directly, not self-synchronized against arcl_resume */
@@ -387,11 +430,14 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
         char quoted_cmd[220];
         mcp_json_write_quoted(command, quoted_cmd, sizeof(quoted_cmd));
         snprintf(type_req, sizeof(type_req), "{\"text\":%s}", quoted_cmd);
+        long typed_frames = 0;
         if (!arcl_l0_call("arcl_type", type_req, l1->l0, type_result, sizeof(type_result), type_err, sizeof(type_err)))
         {
-            mcp_json_set_error(error_message, error_size, type_err[0] ? type_err : "arcl_type failed while echoing the command");
+            mcp_json_set_error(error_message, error_size, type_err[0] ? type_err : "internal: arcl_type failed while echoing the command");
             return 0;
         }
+        if (mcp_json_get_long_any(type_result, "frames_used", &typed_frames))
+            total_frames += typed_frames;
     }
 
     {
@@ -417,6 +463,7 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
         }
     }
 
+    typing_frames = total_frames;
     px68k_frontend_set_key(RETROK_RETURN, 1);
     arcl_control_run_frames(l1->control, 2);
     px68k_frontend_set_key(RETROK_RETURN, 0);
@@ -424,7 +471,7 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
     total_frames += 3;
 
     matched = 0;
-    while (total_frames < ARCL_COMMAND_MAX_FRAMES)
+    while (total_frames - typing_frames < ARCL_COMMAND_MAX_FRAMES)
     {
         char line[256];
         size_t prompt_len = strlen(prompt);
@@ -449,7 +496,11 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
 
     if (!matched)
     {
-        mcp_json_set_error(error_message, error_size, "timed out waiting for the prompt to return (6000 frames)");
+        /* 12.1: report how far it got; the server adds the error. */
+        mcp_json_appendf(result_json, result_size, &used, "{\"frames_used\":%ld,\"stop_reason\":\"frames\"", total_frames);
+        arcl_control_append_status(l1->control, result_json, result_size, used, -1);
+        mcp_json_set_error_code(error_message, error_size, "limit_exceeded",
+            "timed out waiting for the prompt to come back (6000 frames)");
         return 0;
     }
 
@@ -467,15 +518,18 @@ static int handle_command(arcl_l1_t *l1, const char *request_json,
         quoted = (char *)malloc(len * 2 + 64);
         if (!quoted)
         {
-            mcp_json_set_error(error_message, error_size, "out of memory");
+            mcp_json_set_error_code(error_message, error_size, "internal", "out of memory");
             return 0;
         }
         mcp_json_write_quoted(text, quoted, len * 2 + 64);
         mcp_json_write_quoted(prompt, quoted_prompt, sizeof(quoted_prompt));
         mcp_json_write_quoted(command, quoted_command, sizeof(quoted_command));
-        used = (size_t)snprintf(result_json, result_size,
-            "{\"command\":%s,\"prompt\":%s,\"cols\":%u,\"rows\":%u,\"console\":%s",
-            quoted_command, quoted_prompt, cols, rows, quoted);
+        used = 0;
+        mcp_json_appendf(result_json, result_size, &used,
+            "{\"command\":%s,\"prompt\":%s,\"stop_reason\":\"text_match\",\"cols\":%u,\"rows\":%u,",
+            quoted_command, quoted_prompt, cols, rows);
+        append_lines(result_json, result_size, &used, text);
+        mcp_json_appendf(result_json, result_size, &used, ",\"console\":%s", quoted);
         free(quoted);
     }
     arcl_control_append_status(l1->control, result_json, result_size, used, total_frames);
@@ -499,16 +553,19 @@ static int handle_mount(arcl_l1_t *l1, const char *request_json,
     }
     if (strcmp(action, "insert") == 0)
     {
-        char path[1024];
-        char quoted_path[1100];
-        if (!mcp_json_get_string_any(request_json, "path", path, sizeof(path)))
+        char requested[1024];
+        char path[1100];
+        char quoted_path[1200];
+        if (!mcp_json_get_string_any(request_json, "path", requested, sizeof(requested)))
         {
-            mcp_json_set_error(error_message, error_size, "insert requires a string field 'path'");
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "insert requires a string field 'path'");
             return 0;
         }
+        if (!arcl_paths_resolve(requested, 0, 0, path, sizeof(path), error_message, error_size))
+            return 0;
         if (!px68k_frontend_mount(path))
         {
-            mcp_json_set_error(error_message, error_size, "the core rejected the disk image (bad path or unsupported format)");
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "the core rejected the disk image (unsupported format?)");
             return 0;
         }
         mcp_json_write_quoted(path, quoted_path, sizeof(quoted_path));
@@ -520,7 +577,7 @@ static int handle_mount(arcl_l1_t *l1, const char *request_json,
     {
         if (!px68k_frontend_eject())
         {
-            mcp_json_set_error(error_message, error_size, "no disk control interface available");
+            mcp_json_set_error_code(error_message, error_size, "unsupported", "no disk control interface available");
             return 0;
         }
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"eject\"");
@@ -531,35 +588,31 @@ static int handle_mount(arcl_l1_t *l1, const char *request_json,
     return 0;
 }
 
-/* Weak by design (x68k_mcp.md 6.2): this core has no WindrvXM-equivalent
- * host share, so this just lists a host directory's contents at whatever
- * permission the arcl_windows_x68k.exe process itself has - there is no root
- * restriction yet (arcl_common_spec.md 5.4 flags that as required
- * hardening; tracked as future work, not implemented here). */
+/* This core has no WindrvXM-equivalent host share, so this only lists a
+ * host folder - and only inside an --arcl-allow-root folder
+ * (arcl_common_spec.md 5.4, arcl_paths.h). */
 static int handle_host_dir(arcl_l1_t *l1, const char *request_json,
                             char *result_json, size_t result_size,
                             char *error_message, size_t error_size)
 {
-    char path[1024];
+    char requested[1024];
+    char path[1100];
     DIR *dir;
     struct dirent *ent;
     size_t used = 0;
     int first = 1;
 
-    if (!mcp_json_get_string_any(request_json, "path", path, sizeof(path)))
+    if (!mcp_json_get_string_any(request_json, "path", requested, sizeof(requested)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'path'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'path'");
         return 0;
     }
-    if (strstr(path, ".."))
-    {
-        mcp_json_set_error(error_message, error_size, "path must not contain '..'");
+    if (!arcl_paths_resolve(requested, 0, 1, path, sizeof(path), error_message, error_size))
         return 0;
-    }
     dir = opendir(path);
     if (!dir)
     {
-        mcp_json_set_error(error_message, error_size, "failed to open directory (does it exist?)");
+        mcp_json_set_error_code(error_message, error_size, "not_found", "failed to open the folder");
         return 0;
     }
 
@@ -591,9 +644,9 @@ static int handle_host_dir(arcl_l1_t *l1, const char *request_json,
     closedir(dir);
 
     {
-        char quoted_path[1100];
-        mcp_json_write_quoted(path, quoted_path, sizeof(quoted_path));
-        mcp_json_appendf(result_json, result_size, &used, "],\"path\":%s", quoted_path);
+        char *quoted_path = mcp_json_quote_alloc(path);
+        mcp_json_appendf(result_json, result_size, &used, "],\"path\":%s", quoted_path ? quoted_path : "\"\"");
+        free(quoted_path);
     }
     arcl_control_append_status(l1->control, result_json, result_size, used, -1);
     return 1;
@@ -617,6 +670,6 @@ int arcl_l1_call(const char *name, const char *request_json, void *userdata,
     if (strcmp(name, "arcl_host_dir") == 0)
         return handle_host_dir(l1, request_json, result_json, result_size, error_message, error_size);
 
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown L1 tool");
     return 0;
 }

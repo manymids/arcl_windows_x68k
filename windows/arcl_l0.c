@@ -1,23 +1,28 @@
-/* L0 tools: arcl_screenshot, arcl_key, arcl_clear_input.
+/* L0 tools: arcl_screenshot, arcl_key, arcl_clear_input, arcl_type,
+ * arcl_mouse, arcl_joypad, arcl_input_state, arcl_input_macro,
+ * arcl_audio_record (arcl_common_spec.md 12.5-12.8).
  *
  * arcl_key/arcl_clear_input write into frontend_core's held-key state,
  * which core_input_state() (frontend_core.c) exposes to the emulated
  * keyboard. arcl_screenshot reads the framebuffer frontend_core keeps
- * (px68k_frontend_get_frame()) and crops/scales/grids it in-place before
- * handing it to png_write.c.
+ * (px68k_frontend_get_frame()) and crops/scales/grids it before handing it
+ * to png_write.c; the PNG goes out as an MCP image block.
  */
 #include "arcl_l0.h"
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <math.h>
 
+#include "arcl_paths.h"
 #include "base64.h"
 #include "frontend_core.h"
 #include "libretro.h" /* RETROK_* */
 #include "mcp_json.h"
+#include "mcp_server.h" /* mcp_server_attach_content */
 #include "png_write.h"
 #include "wav_write.h"
 
@@ -26,6 +31,9 @@
  * silence is exactly 0, but a tiny noise floor is normal even with
  * nothing intentionally playing. */
 #define PX68K_AUDIO_SILENCE_PEAK 256
+/* The capture buffer holds PX68K_AUDIO_CAP_SECONDS; at the X68000's
+ * slowest common rate (~55.46 fps) this many frames still fit. */
+#define PX68K_AUDIO_MAX_FRAMES 3300
 
 #define PX68K_MAGENTA565 0xF81Fu
 #define PX68K_MAX_SCALE 16u
@@ -33,77 +41,93 @@
  * must always fit, so the cap can't go below that. It's set right at that
  * boundary rather than higher: crop+scale is meant to zoom into a *smaller*
  * region, not blow the whole screen up past its own pixel count. This also
- * bounds the worst-case inline base64 PNG payload mcp_server.c's response
- * buffer has to hold (see MCP_RESULT_MAX there). */
+ * bounds the worst-case inline base64 PNG payload mcp_server.c has to hold. */
 #define PX68K_MAX_SCALED_PIXELS 480000u
 #define PX68K_MAX_TAP_FRAMES 3600
 #define PX68K_MAX_TYPE_CHARS 256
 #define PX68K_MAX_MACRO_STEPS 16
 #define PX68K_MAX_MACRO_TOTAL_FRAMES 10000
-/* Must be at least as generous as a standalone tool call's own result
- * buffer (mcp_server.c's MCP_RESULT_MAX) - see the comment on sub_result
- * in handle_macro() below for why. */
-#define PX68K_MACRO_STEP_RESULT_MAX (3 * 1024 * 1024)
+/* A step's reply is collected whole into the macro's reply; screenshots go
+ * out as image blocks, so a step reply is small. */
+#define PX68K_MACRO_STEP_RESULT_MAX (256 * 1024)
 
 struct arcl_l0 {
     arcl_control_t *control;
+    arcl_l0_step_check_fn step_check;
+    arcl_l0_step_call_fn step_call;
+    void *step_userdata;
 };
 
+/* Key names (12.6). Lookups are case-insensitive. `canonical` entries are
+ * the names replies use (arcl_input_state's `keys`); the others are aliases
+ * of the canonical entry with the same code. Codes are RETROK_* values the
+ * core's handle_retrok() (px68k-libretro/libretro.c, KeyTable) turns into
+ * X68000 scancodes - a name is only listed if that table reaches it. */
 typedef struct {
     const char *name;
     unsigned code;
+    int canonical;
     int blocked; /* core-internal side effect if pressed via MCP; see x68k_mcp.md 6.1 */
 } key_entry_t;
 
 static const key_entry_t KEY_TABLE[] = {
-    { "a", RETROK_a, 0 }, { "b", RETROK_b, 0 }, { "c", RETROK_c, 0 }, { "d", RETROK_d, 0 },
-    { "e", RETROK_e, 0 }, { "f", RETROK_f, 0 }, { "g", RETROK_g, 0 }, { "h", RETROK_h, 0 },
-    { "i", RETROK_i, 0 }, { "j", RETROK_j, 0 }, { "k", RETROK_k, 0 }, { "l", RETROK_l, 0 },
-    { "m", RETROK_m, 0 }, { "n", RETROK_n, 0 }, { "o", RETROK_o, 0 }, { "p", RETROK_p, 0 },
-    { "q", RETROK_q, 0 }, { "r", RETROK_r, 0 }, { "s", RETROK_s, 0 }, { "t", RETROK_t, 0 },
-    { "u", RETROK_u, 0 }, { "v", RETROK_v, 0 }, { "w", RETROK_w, 0 }, { "x", RETROK_x, 0 },
-    { "y", RETROK_y, 0 }, { "z", RETROK_z, 0 },
-    { "0", RETROK_0, 0 }, { "1", RETROK_1, 0 }, { "2", RETROK_2, 0 }, { "3", RETROK_3, 0 },
-    { "4", RETROK_4, 0 }, { "5", RETROK_5, 0 }, { "6", RETROK_6, 0 }, { "7", RETROK_7, 0 },
-    { "8", RETROK_8, 0 }, { "9", RETROK_9, 0 },
-    { "space", RETROK_SPACE, 0 }, { "return", RETROK_RETURN, 0 }, { "enter", RETROK_RETURN, 0 },
-    { "tab", RETROK_TAB, 0 }, { "backspace", RETROK_BACKSPACE, 0 }, { "escape", RETROK_ESCAPE, 0 },
-    { "minus", RETROK_MINUS, 0 }, { "equals", RETROK_EQUALS, 0 }, { "comma", RETROK_COMMA, 0 },
-    { "period", RETROK_PERIOD, 0 }, { "slash", RETROK_SLASH, 0 }, { "semicolon", RETROK_SEMICOLON, 0 },
-    { "quote", RETROK_QUOTE, 0 }, { "leftbracket", RETROK_LEFTBRACKET, 0 },
-    { "rightbracket", RETROK_RIGHTBRACKET, 0 }, { "backslash", RETROK_BACKSLASH, 0 },
-    { "backquote", RETROK_BACKQUOTE, 0 },
-    { "up", RETROK_UP, 0 }, { "down", RETROK_DOWN, 0 }, { "left", RETROK_LEFT, 0 }, { "right", RETROK_RIGHT, 0 },
-    { "insert", RETROK_INSERT, 0 }, { "delete", RETROK_DELETE, 0 }, { "home", RETROK_HOME, 0 },
-    { "end", RETROK_END, 0 }, { "pageup", RETROK_PAGEUP, 0 }, { "pagedown", RETROK_PAGEDOWN, 0 },
-    { "f1", RETROK_F1, 0 }, { "f2", RETROK_F2, 0 }, { "f3", RETROK_F3, 0 }, { "f4", RETROK_F4, 0 },
-    { "f5", RETROK_F5, 0 }, { "f6", RETROK_F6, 0 }, { "f7", RETROK_F7, 0 }, { "f8", RETROK_F8, 0 },
-    { "f9", RETROK_F9, 0 }, { "f10", RETROK_F10, 0 },
-    { "f12", RETROK_F12, 1 },        /* core: opens the built-in menu (WinUI_Menu), see x68k_mcp.md 6.1 */
-    { "scrolllock", RETROK_SCROLLOCK, 1 }, /* core: toggles MIDI output, see x68k_mcp.md 6.1 */
-    { "shift", RETROK_LSHIFT, 0 }, { "lshift", RETROK_LSHIFT, 0 }, { "rshift", RETROK_RSHIFT, 0 },
-    { "ctrl", RETROK_LCTRL, 0 }, { "lctrl", RETROK_LCTRL, 0 }, { "rctrl", RETROK_RCTRL, 0 },
-    { "alt", RETROK_LALT, 0 }, { "lalt", RETROK_LALT, 0 }, { "ralt", RETROK_RALT, 0 },
-    { "capslock", RETROK_CAPSLOCK, 0 }, { "numlock", RETROK_NUMLOCK, 0 },
-    { "kp0", RETROK_KP0, 0 }, { "kp1", RETROK_KP1, 0 }, { "kp2", RETROK_KP2, 0 }, { "kp3", RETROK_KP3, 0 },
-    { "kp4", RETROK_KP4, 0 }, { "kp5", RETROK_KP5, 0 }, { "kp6", RETROK_KP6, 0 }, { "kp7", RETROK_KP7, 0 },
-    { "kp8", RETROK_KP8, 0 }, { "kp9", RETROK_KP9, 0 }, { "kp_period", RETROK_KP_PERIOD, 0 },
-    { "kp_enter", RETROK_KP_ENTER, 0 },
-    /* Shifted-symbol keysyms, needed for arcl_type (see the char table below)
-     * and available individually here too. libretro/keyboard.c's KeyTable[]
-     * maps each of these to the *same physical X68000 scancode* as its
-     * unshifted digit/symbol (e.g. RETROK_EXCLAIM -> the '1' key's scancode),
-     * so the guest only sees the shifted character if LSHIFT is held at the
-     * same time - there is no separate "send shift+1" primitive, you hold
-     * both keys like a real keyboard. */
-    { "exclaim", RETROK_EXCLAIM, 0 }, { "quotedbl", RETROK_QUOTEDBL, 0 }, { "hash", RETROK_HASH, 0 },
-    { "dollar", RETROK_DOLLAR, 0 }, { "ampersand", RETROK_AMPERSAND, 0 },
-    { "leftparen", RETROK_LEFTPAREN, 0 }, { "rightparen", RETROK_RIGHTPAREN, 0 },
-    { "asterisk", RETROK_ASTERISK, 0 }, { "plus", RETROK_PLUS, 0 },
-    { "colon", RETROK_COLON, 0 }, { "less", RETROK_LESS, 0 }, { "greater", RETROK_GREATER, 0 },
-    { "question", RETROK_QUESTION, 0 }, { "at", RETROK_AT, 0 }, { "caret", RETROK_CARET, 0 },
-    { "underscore", RETROK_UNDERSCORE, 0 }, { "leftbrace", RETROK_LEFTBRACE, 0 },
-    { "bar", RETROK_BAR, 0 }, { "rightbrace", RETROK_RIGHTBRACE, 0 }, { "tilde", RETROK_TILDE, 0 },
+    { "a", RETROK_a, 1, 0 }, { "b", RETROK_b, 1, 0 }, { "c", RETROK_c, 1, 0 }, { "d", RETROK_d, 1, 0 },
+    { "e", RETROK_e, 1, 0 }, { "f", RETROK_f, 1, 0 }, { "g", RETROK_g, 1, 0 }, { "h", RETROK_h, 1, 0 },
+    { "i", RETROK_i, 1, 0 }, { "j", RETROK_j, 1, 0 }, { "k", RETROK_k, 1, 0 }, { "l", RETROK_l, 1, 0 },
+    { "m", RETROK_m, 1, 0 }, { "n", RETROK_n, 1, 0 }, { "o", RETROK_o, 1, 0 }, { "p", RETROK_p, 1, 0 },
+    { "q", RETROK_q, 1, 0 }, { "r", RETROK_r, 1, 0 }, { "s", RETROK_s, 1, 0 }, { "t", RETROK_t, 1, 0 },
+    { "u", RETROK_u, 1, 0 }, { "v", RETROK_v, 1, 0 }, { "w", RETROK_w, 1, 0 }, { "x", RETROK_x, 1, 0 },
+    { "y", RETROK_y, 1, 0 }, { "z", RETROK_z, 1, 0 },
+    { "0", RETROK_0, 1, 0 }, { "1", RETROK_1, 1, 0 }, { "2", RETROK_2, 1, 0 }, { "3", RETROK_3, 1, 0 },
+    { "4", RETROK_4, 1, 0 }, { "5", RETROK_5, 1, 0 }, { "6", RETROK_6, 1, 0 }, { "7", RETROK_7, 1, 0 },
+    { "8", RETROK_8, 1, 0 }, { "9", RETROK_9, 1, 0 },
+    { "return", RETROK_RETURN, 1, 0 }, { "space", RETROK_SPACE, 1, 0 }, { "escape", RETROK_ESCAPE, 1, 0 },
+    { "backspace", RETROK_BACKSPACE, 1, 0 }, { "tab", RETROK_TAB, 1, 0 },
+    { "shift", RETROK_LSHIFT, 1, 0 }, { "ctrl", RETROK_LCTRL, 1, 0 },
+    { "up", RETROK_UP, 1, 0 }, { "down", RETROK_DOWN, 1, 0 }, { "left", RETROK_LEFT, 1, 0 },
+    { "right", RETROK_RIGHT, 1, 0 }, { "home", RETROK_HOME, 1, 0 }, { "insert", RETROK_INSERT, 1, 0 },
+    { "delete", RETROK_DELETE, 1, 0 },
+    { "f1", RETROK_F1, 1, 0 }, { "f2", RETROK_F2, 1, 0 }, { "f3", RETROK_F3, 1, 0 }, { "f4", RETROK_F4, 1, 0 },
+    { "f5", RETROK_F5, 1, 0 }, { "f6", RETROK_F6, 1, 0 }, { "f7", RETROK_F7, 1, 0 }, { "f8", RETROK_F8, 1, 0 },
+    { "f9", RETROK_F9, 1, 0 }, { "f10", RETROK_F10, 1, 0 },
+    /* Symbol keys of the X68000 JIS keyboard, by the character on the key. */
+    { "minus", RETROK_MINUS, 1, 0 },          /* - = */
+    { "caret", RETROK_CARET, 1, 0 },          /* ^ ~ (the key right of minus) */
+    { "backslash", RETROK_BACKSLASH, 1, 0 },  /* yen | */
+    { "at", RETROK_BACKQUOTE, 1, 0 },         /* @ ` */
+    { "leftbracket", RETROK_LEFTBRACKET, 1, 0 },
+    { "semicolon", RETROK_SEMICOLON, 1, 0 },  /* ; + */
+    { "colon", RETROK_COLON, 1, 0 },          /* : * */
+    { "rightbracket", RETROK_RIGHTBRACKET, 1, 0 },
+    { "comma", RETROK_COMMA, 1, 0 }, { "period", RETROK_PERIOD, 1, 0 }, { "slash", RETROK_SLASH, 1, 0 },
+    { "underscore", RETROK_UNDERSCORE, 1, 0 }, /* _ (the RO key) */
+    /* X68000-only keys. */
+    { "rollup", RETROK_PAGEDOWN, 1, 0 }, { "rolldown", RETROK_PAGEUP, 1, 0 }, { "undo", RETROK_END, 1, 0 },
+    { "help", RETROK_F11, 1, 0 }, { "clr", RETROK_CLEAR, 1, 0 }, { "capslock", RETROK_CAPSLOCK, 1, 0 },
+    { "kigou", RETROK_PRINT, 1, 0 }, { "break", RETROK_BREAK, 1, 0 },
+    { "opt1", RETROK_LALT, 1, 0 }, { "opt2", RETROK_RALT, 1, 0 },
+    { "kp0", RETROK_KP0, 1, 0 }, { "kp1", RETROK_KP1, 1, 0 }, { "kp2", RETROK_KP2, 1, 0 }, { "kp3", RETROK_KP3, 1, 0 },
+    { "kp4", RETROK_KP4, 1, 0 }, { "kp5", RETROK_KP5, 1, 0 }, { "kp6", RETROK_KP6, 1, 0 }, { "kp7", RETROK_KP7, 1, 0 },
+    { "kp8", RETROK_KP8, 1, 0 }, { "kp9", RETROK_KP9, 1, 0 }, { "kp_period", RETROK_KP_PERIOD, 1, 0 },
+    { "kp_enter", RETROK_KP_ENTER, 1, 0 }, { "kp_plus", RETROK_KP_PLUS, 1, 0 }, { "kp_minus", RETROK_KP_MINUS, 1, 0 },
+    { "kp_multiply", RETROK_KP_MULTIPLY, 1, 0 }, { "kp_divide", RETROK_KP_DIVIDE, 1, 0 },
+    { "kp_equals", RETROK_KP_EQUALS, 1, 0 },
+    /* Refused: the core reacts to them itself. */
+    { "f12", RETROK_F12, 1, 1 },             /* opens the built-in menu (WinUI_Menu) */
+    { "touroku", RETROK_SCROLLOCK, 1, 1 },   /* toggles MIDI output */
+    /* Aliases. */
+    { "enter", RETROK_RETURN, 0, 0 }, { "esc", RETROK_ESCAPE, 0, 0 }, { "bs", RETROK_BACKSPACE, 0, 0 },
+    { "ins", RETROK_INSERT, 0, 0 }, { "del", RETROK_DELETE, 0, 0 },
+    { "lshift", RETROK_LSHIFT, 0, 0 }, { "rshift", RETROK_LSHIFT, 0, 0 },
+    { "lctrl", RETROK_LCTRL, 0, 0 }, { "rctrl", RETROK_LCTRL, 0, 0 },
+    { "equal", RETROK_CARET, 0, 0 }, { "equals", RETROK_CARET, 0, 0 }, { "tilde", RETROK_CARET, 0, 0 },
+    { "quote", RETROK_COLON, 0, 0 }, { "asterisk", RETROK_COLON, 0, 0 }, { "backquote", RETROK_BACKQUOTE, 0, 0 },
+    { "pagedown", RETROK_PAGEDOWN, 0, 0 }, { "pageup", RETROK_PAGEUP, 0, 0 }, { "end", RETROK_END, 0, 0 },
+    { "f11", RETROK_F11, 0, 0 }, { "clear", RETROK_CLEAR, 0, 0 }, { "numlock", RETROK_CLEAR, 0, 0 },
+    { "print", RETROK_PRINT, 0, 0 }, { "pause", RETROK_BREAK, 0, 0 },
+    { "alt", RETROK_LALT, 0, 0 }, { "lalt", RETROK_LALT, 0, 0 }, { "ralt", RETROK_RALT, 0, 0 },
+    { "opt.1", RETROK_LALT, 0, 0 }, { "opt.2", RETROK_RALT, 0, 0 },
+    { "scrolllock", RETROK_SCROLLOCK, 0, 1 },
 };
 
 typedef struct {
@@ -112,14 +136,14 @@ typedef struct {
 } joypad_entry_t;
 
 static const joypad_entry_t JOYPAD_TABLE[] = {
-    { "b", RETRO_DEVICE_ID_JOYPAD_B }, { "y", RETRO_DEVICE_ID_JOYPAD_Y },
-    { "select", RETRO_DEVICE_ID_JOYPAD_SELECT }, { "start", RETRO_DEVICE_ID_JOYPAD_START },
     { "up", RETRO_DEVICE_ID_JOYPAD_UP }, { "down", RETRO_DEVICE_ID_JOYPAD_DOWN },
     { "left", RETRO_DEVICE_ID_JOYPAD_LEFT }, { "right", RETRO_DEVICE_ID_JOYPAD_RIGHT },
-    { "a", RETRO_DEVICE_ID_JOYPAD_A }, { "x", RETRO_DEVICE_ID_JOYPAD_X },
+    { "a", RETRO_DEVICE_ID_JOYPAD_A }, { "b", RETRO_DEVICE_ID_JOYPAD_B },
+    { "x", RETRO_DEVICE_ID_JOYPAD_X }, { "y", RETRO_DEVICE_ID_JOYPAD_Y },
     { "l", RETRO_DEVICE_ID_JOYPAD_L }, { "r", RETRO_DEVICE_ID_JOYPAD_R },
     { "l2", RETRO_DEVICE_ID_JOYPAD_L2 }, { "r2", RETRO_DEVICE_ID_JOYPAD_R2 },
     { "l3", RETRO_DEVICE_ID_JOYPAD_L3 }, { "r3", RETRO_DEVICE_ID_JOYPAD_R3 },
+    { "start", RETRO_DEVICE_ID_JOYPAD_START }, { "select", RETRO_DEVICE_ID_JOYPAD_SELECT },
 };
 
 /* ASCII -> (RETROK_* code, needs LSHIFT held) for arcl_type.
@@ -188,12 +212,39 @@ static int char_to_retrok(unsigned char c, unsigned *code, int *shift)
     }
 }
 
-static int lookup_key(const char *name, const key_entry_t **out)
+int arcl_l0_text_typeable(const char *text, size_t *bad_index)
 {
     size_t i;
+    for (i = 0; text[i]; i++)
+    {
+        unsigned code;
+        int shift;
+        if (!char_to_retrok((unsigned char)text[i], &code, &shift))
+        {
+            if (bad_index)
+                *bad_index = i;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void lower_copy(const char *in, char *out, size_t out_size)
+{
+    size_t i;
+    for (i = 0; in[i] && i + 1 < out_size; i++)
+        out[i] = (char)tolower((unsigned char)in[i]);
+    out[i] = '\0';
+}
+
+static int lookup_key(const char *name, const key_entry_t **out)
+{
+    char lower[64];
+    size_t i;
+    lower_copy(name, lower, sizeof(lower));
     for (i = 0; i < sizeof(KEY_TABLE) / sizeof(KEY_TABLE[0]); i++)
     {
-        if (strcmp(KEY_TABLE[i].name, name) == 0)
+        if (strcmp(KEY_TABLE[i].name, lower) == 0)
         {
             *out = &KEY_TABLE[i];
             return 1;
@@ -202,14 +253,26 @@ static int lookup_key(const char *name, const key_entry_t **out)
     return 0;
 }
 
-static int lookup_joypad(const char *name, unsigned *id)
+/* The canonical name for a key code (first canonical entry with it). */
+static const char *canonical_key_name(unsigned code)
 {
     size_t i;
+    for (i = 0; i < sizeof(KEY_TABLE) / sizeof(KEY_TABLE[0]); i++)
+        if (KEY_TABLE[i].canonical && KEY_TABLE[i].code == code)
+            return KEY_TABLE[i].name;
+    return "unknown";
+}
+
+static int lookup_joypad(const char *name, const joypad_entry_t **out)
+{
+    char lower[32];
+    size_t i;
+    lower_copy(name, lower, sizeof(lower));
     for (i = 0; i < sizeof(JOYPAD_TABLE) / sizeof(JOYPAD_TABLE[0]); i++)
     {
-        if (strcmp(JOYPAD_TABLE[i].name, name) == 0)
+        if (strcmp(JOYPAD_TABLE[i].name, lower) == 0)
         {
-            *id = JOYPAD_TABLE[i].id;
+            *out = &JOYPAD_TABLE[i];
             return 1;
         }
     }
@@ -234,6 +297,33 @@ void arcl_l0_shutdown(arcl_l0_t *l0)
     free(l0);
 }
 
+void arcl_l0_set_step_handlers(arcl_l0_t *l0, arcl_l0_step_check_fn check, arcl_l0_step_call_fn call,
+                               void *userdata)
+{
+    if (!l0)
+        return;
+    l0->step_check = check;
+    l0->step_call = call;
+    l0->step_userdata = userdata;
+}
+
+/* Reads an optional integer argument. Returns 1 with *out set (or left at
+ * its default when absent), 0 when present but not an integer (the server
+ * type-checks first, so this only matters for direct internal calls). */
+static int optional_long(const char *json, const char *key, long *out)
+{
+    if (!mcp_json_has_key(json, key))
+        return 1;
+    return mcp_json_get_long_any(json, key, out);
+}
+
+static unsigned long long current_frame(arcl_l0_t *l0)
+{
+    unsigned long long frame = 0;
+    arcl_control_get_status(l0->control, &frame, NULL);
+    return frame;
+}
+
 static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
                               char *result_json, size_t result_size,
                               char *error_message, size_t error_size)
@@ -246,19 +336,20 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
     int have_h = mcp_json_get_long_any(request_json, "h", &h);
     int have_scale = mcp_json_get_long_any(request_json, "scale", &scale);
     int have_grid = mcp_json_get_long_any(request_json, "grid", &grid);
-    char path[1024];
-    int have_path = mcp_json_get_string_any(request_json, "path", path, sizeof(path));
+    char requested_path[1024];
+    char path[1100];
+    int have_path = mcp_json_get_string_any(request_json, "path", requested_path, sizeof(requested_path));
     int want_inline = 1;
     mcp_json_get_bool_any(request_json, "inline", &want_inline);
 
     if (!frame.valid)
     {
-        mcp_json_set_error(error_message, error_size, "no frame available yet; call arcl_run first");
+        mcp_json_set_error_code(error_message, error_size, "not_found", "no frame available yet; call arcl_run first");
         return 0;
     }
     if ((have_x || have_y || have_w || have_h) && !(have_x && have_y && have_w && have_h))
     {
-        mcp_json_set_error(error_message, error_size, "specify all of x,y,w,h together, or none for the full frame");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "specify all of x,y,w,h together, or none for the full frame");
         return 0;
     }
     if (!have_x)
@@ -269,28 +360,31 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
         (unsigned long)x + (unsigned long)w > frame.width ||
         (unsigned long)y + (unsigned long)h > frame.height)
     {
-        mcp_json_set_error(error_message, error_size, "crop rectangle out of bounds of the current frame");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "crop rectangle out of bounds of the current frame");
         return 0;
     }
     if (!have_scale)
         scale = 1;
     if (scale < 1 || (unsigned long)scale > PX68K_MAX_SCALE)
     {
-        mcp_json_set_error(error_message, error_size, "scale must be between 1 and 16");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "scale must be between 1 and 16");
         return 0;
     }
     if (have_grid && grid > 0 && scale < 2)
     {
-        mcp_json_set_error(error_message, error_size, "grid requires scale >= 2");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "grid requires scale >= 2");
         return 0;
     }
     if (!have_grid || grid < 0)
         grid = 0;
     if ((unsigned long long)(w * scale) * (unsigned long long)(h * scale) > PX68K_MAX_SCALED_PIXELS)
     {
-        mcp_json_set_error(error_message, error_size, "scaled output too large; crop with x/y/w/h or reduce scale");
+        mcp_json_set_error_code(error_message, error_size, "limit_exceeded",
+            "scaled output above 480000 pixels; crop with x/y/w/h or reduce scale");
         return 0;
     }
+    if (have_path && !arcl_paths_resolve(requested_path, 1, 0, path, sizeof(path), error_message, error_size))
+        return 0;
 
     {
         unsigned ow = (unsigned)(w * scale);
@@ -299,27 +393,24 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
         uint16_t *buf = (uint16_t *)malloc((size_t)ow * oh * sizeof(uint16_t));
         uint8_t *png_data = NULL;
         size_t png_size = 0;
-        size_t used;
+        size_t used = 0;
 
         if (!crop || !buf)
         {
             free(crop);
             free(buf);
-            mcp_json_set_error(error_message, error_size, "out of memory");
+            mcp_json_set_error_code(error_message, error_size, "internal", "out of memory");
             return 0;
         }
-        /* Copies the crop's actual pixel bytes out while holding the frame
-         * lock (frontend_core.c), unlike reading straight through
-         * frame.pixels here would: that pointer is into the core's own
-         * buffer, which a concurrent arcl_resume can overwrite in place on
-         * its next run_frame()/video_cb mid-copy. Also re-validates bounds
-         * against whatever frame is current *now*, in case one raced in
-         * between the check above and this call. */
+        /* Copies the crop's pixel bytes out while holding the frame lock
+         * (frontend_core.c), so a concurrent arcl_resume cannot overwrite
+         * them mid-copy, and re-validates the bounds against the frame
+         * that is current now. */
         if (!px68k_frontend_copy_frame_rect((unsigned)x, (unsigned)y, (unsigned)w, (unsigned)h, crop))
         {
             free(crop);
             free(buf);
-            mcp_json_set_error(error_message, error_size,
+            mcp_json_set_error_code(error_message, error_size, "busy",
                 "frame changed size while preparing the screenshot; try again");
             return 0;
         }
@@ -353,9 +444,10 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
         if (!px68k_encode_png_rgb565(buf, ow, oh, ow, &png_data, &png_size))
         {
             free(buf);
-            mcp_json_set_error(error_message, error_size, "PNG encoding failed");
+            mcp_json_set_error_code(error_message, error_size, "internal", "PNG encoding failed");
             return 0;
         }
+        free(buf);
 
         if (have_path)
         {
@@ -364,46 +456,39 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
             {
                 if (fp) fclose(fp);
                 free(png_data);
-                free(buf);
-                mcp_json_set_error(error_message, error_size, "failed to write PNG to path");
+                mcp_json_set_error_code(error_message, error_size, "internal", "failed to write PNG to path");
                 return 0;
             }
             fclose(fp);
         }
 
-        if (have_path)
+        if (want_inline)
         {
-            char quoted_path[1200];
-            mcp_json_write_quoted(path, quoted_path, sizeof(quoted_path));
-            used = (size_t)snprintf(result_json, result_size,
-                "{\"source_width\":%u,\"source_height\":%u,\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,"
-                "\"scale\":%ld,\"width\":%u,\"height\":%u,\"path\":%s",
-                frame.width, frame.height, x, y, w, h, scale, ow, oh, quoted_path);
-        }
-        else
-        {
-            used = (size_t)snprintf(result_json, result_size,
-                "{\"source_width\":%u,\"source_height\":%u,\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,"
-                "\"scale\":%ld,\"width\":%u,\"height\":%u",
-                frame.width, frame.height, x, y, w, h, scale, ow, oh);
-        }
-
-        if (want_inline && used < result_size)
-        {
+            /* 12.8: the picture is an MCP image block, not a payload field. */
             size_t b64_needed = px68k_base64_encoded_size(png_size);
             char *b64 = (char *)malloc(b64_needed);
-            if (b64 && px68k_base64_encode(png_data, png_size, b64, b64_needed))
+            if (!b64 || !px68k_base64_encode(png_data, png_size, b64, b64_needed) ||
+                !mcp_server_attach_content("image", "image/png", b64))
             {
-                int n = snprintf(result_json + used, result_size - used, ",\"image_png_base64\":\"%s\"", b64);
-                if (n > 0)
-                    used += (size_t)n;
+                free(b64);
+                free(png_data);
+                mcp_json_set_error_code(error_message, error_size, "internal", "out of memory for the image block");
+                return 0;
             }
             free(b64);
         }
-
         free(png_data);
-        free(buf);
 
+        mcp_json_appendf(result_json, result_size, &used,
+            "{\"source_width\":%u,\"source_height\":%u,\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld,"
+            "\"scale\":%ld,\"width\":%u,\"height\":%u,\"inline\":%s",
+            frame.width, frame.height, x, y, w, h, scale, ow, oh, want_inline ? "true" : "false");
+        if (have_path)
+        {
+            char *quoted_path = mcp_json_quote_alloc(path);
+            mcp_json_appendf(result_json, result_size, &used, ",\"path\":%s", quoted_path ? quoted_path : "\"\"");
+            free(quoted_path);
+        }
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
@@ -421,57 +506,56 @@ static int handle_key(arcl_l0_t *l0, const char *request_json,
 
     if (!mcp_json_get_string_any(request_json, "key", key_name, sizeof(key_name)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'key'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'key'");
         return 0;
     }
     if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (press/release/tap)");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'action' (press/release/tap)");
         return 0;
     }
     if (!lookup_key(key_name, &entry))
     {
-        mcp_json_set_error(error_message, error_size, "unmapped key name; see x68k_mcp.md for the supported key set");
+        char msg[160];
+        snprintf(msg, sizeof(msg), "no key named '%s' on this machine (see the arcl_key description)", key_name);
+        mcp_json_set_error_code(error_message, error_size, "unknown_key", msg);
         return 0;
     }
     if (entry->blocked)
     {
-        mcp_json_set_error(error_message, error_size,
-                     "this key is blocked from arcl_key: it triggers a core-internal side effect "
-                     "(F12 opens the built-in menu, ScrollLock toggles MIDI); see x68k_mcp.md 6.1");
+        mcp_json_set_error_code(error_message, error_size, "unsupported",
+                     "this key is refused by arcl_key: the core reacts to it itself "
+                     "(F12 opens the built-in menu, touroku/ScrollLock toggles MIDI); see x68k_mcp.md 6.1");
         return 0;
     }
 
-    if (strcmp(action, "press") == 0)
+    if (strcmp(action, "press") == 0 || strcmp(action, "release") == 0)
     {
-        px68k_frontend_set_key(entry->code, 1);
-        used = (size_t)snprintf(result_json, result_size, "{\"key\":\"%s\",\"action\":\"press\"", key_name);
-        arcl_control_append_status(l0->control, result_json, result_size, used, -1);
-        return 1;
-    }
-    if (strcmp(action, "release") == 0)
-    {
-        px68k_frontend_set_key(entry->code, 0);
-        used = (size_t)snprintf(result_json, result_size, "{\"key\":\"%s\",\"action\":\"release\"", key_name);
+        int press = strcmp(action, "press") == 0;
+        px68k_frontend_set_key(entry->code, press);
+        used = (size_t)snprintf(result_json, result_size, "{\"key\":\"%s\",\"action\":\"%s\"",
+                                canonical_key_name(entry->code), action);
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
     if (strcmp(action, "tap") == 0)
     {
-        mcp_json_get_long_any(request_json, "frames", &frames);
-        if (frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
+        if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
         {
-            mcp_json_set_error(error_message, error_size, "frames must be between 1 and 3600");
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
             return 0;
         }
+        /* 12.5: held for exactly `frames` frames, released without an extra
+         * frame (the release is seen by the guest on the next frame run). */
         px68k_frontend_set_key(entry->code, 1);
         arcl_control_run_frames(l0->control, frames);
         px68k_frontend_set_key(entry->code, 0);
-        used = (size_t)snprintf(result_json, result_size, "{\"key\":\"%s\",\"action\":\"tap\"", key_name);
+        used = (size_t)snprintf(result_json, result_size, "{\"key\":\"%s\",\"action\":\"tap\",\"stop_reason\":\"frames\"",
+                                canonical_key_name(entry->code));
         arcl_control_append_status(l0->control, result_json, result_size, used, frames);
         return 1;
     }
-    mcp_json_set_error(error_message, error_size, "action must be press, release, or tap");
+    mcp_json_set_error_code(error_message, error_size, "bad_argument", "action must be press, release, or tap");
     return 0;
 }
 
@@ -493,44 +577,33 @@ static int handle_type(arcl_l0_t *l0, const char *request_json,
     size_t i, len;
     size_t used;
     long frames_used = 0;
+    size_t typed = 0, dropped = 0;
 
     if (!mcp_json_get_string_any(request_json, "text", text, sizeof(text)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'text'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "missing required string field 'text' (at most 256 bytes)");
         return 0;
     }
-    mcp_json_get_long_any(request_json, "frames", &hold_frames);
-    if (hold_frames < 1 || hold_frames > PX68K_MAX_TAP_FRAMES)
+    if (!optional_long(request_json, "frames", &hold_frames) || hold_frames < 1 || hold_frames > PX68K_MAX_TAP_FRAMES)
     {
-        mcp_json_set_error(error_message, error_size, "frames must be between 1 and 3600");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
         return 0;
     }
     len = strlen(text);
 
-    /* Validate every character up front and fail atomically: partially
-     * typing a command line because character 30 of 40 turned out to be
-     * unmapped would be a worse failure mode than typing nothing at all
-     * (arcl_input_macro is the tool that models "ran partway, stopped"). */
     for (i = 0; i < len; i++)
     {
         unsigned code;
         int shift;
         if (!char_to_retrok((unsigned char)text[i], &code, &shift))
         {
-            char msg[128];
-            snprintf(msg, sizeof(msg),
-                     "character '%c' (0x%02x) at position %zu has no mapped key on this keyboard model",
-                     (text[i] >= 0x20 && text[i] < 0x7f) ? text[i] : '?', (unsigned char)text[i], i);
-            mcp_json_set_error(error_message, error_size, msg);
-            return 0;
+            /* 12.5: a character with no key is skipped and counted. A UTF-8
+             * sequence counts as one character. */
+            if (((unsigned char)text[i] & 0xC0) != 0x80)
+                dropped++;
+            continue;
         }
-    }
-
-    for (i = 0; i < len; i++)
-    {
-        unsigned code;
-        int shift;
-        char_to_retrok((unsigned char)text[i], &code, &shift);
         /* Empirically required (verified by screenshot): pressing shift and
          * the base key in the *same* frame snapshot does not produce an
          * uppercase/shifted character - the guest's keyboard driver reads
@@ -553,10 +626,24 @@ static int handle_type(arcl_l0_t *l0, const char *request_json,
             px68k_frontend_set_key(RETROK_LSHIFT, 0);
         arcl_control_run_frames(l0->control, 1); /* gap frame: guarantees a clean up-then-down for repeats */
         frames_used += 1;
+        typed++;
     }
 
-    used = (size_t)snprintf(result_json, result_size, "{\"chars_typed\":%zu", len);
+    used = (size_t)snprintf(result_json, result_size,
+                            "{\"typed\":%zu,\"dropped\":%zu,\"chars_typed\":%zu,\"stop_reason\":\"frames\"",
+                            typed, dropped, typed);
     arcl_control_append_status(l0->control, result_json, result_size, used, frames_used);
+    return 1;
+}
+
+static int set_mouse_button(const char *button, int pressed)
+{
+    if (strcmp(button, "left") == 0)
+        px68k_frontend_set_mouse_left(pressed);
+    else if (strcmp(button, "right") == 0)
+        px68k_frontend_set_mouse_right(pressed);
+    else
+        return 0;
     return 1;
 }
 
@@ -569,43 +656,60 @@ static int handle_mouse(arcl_l0_t *l0, const char *request_json,
 
     if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (move/press/release)");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'action' (move/press/release/tap)");
         return 0;
     }
 
     if (strcmp(action, "move") == 0)
     {
         long dx = 0, dy = 0;
-        mcp_json_get_long_any(request_json, "dx", &dx);
-        mcp_json_get_long_any(request_json, "dy", &dy);
+        if (!optional_long(request_json, "dx", &dx) || !optional_long(request_json, "dy", &dy) ||
+            dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767)
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "dx and dy must be integers in -32768..32767");
+            return 0;
+        }
         px68k_frontend_move_mouse((int)dx, (int)dy);
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"move\",\"dx\":%ld,\"dy\":%ld", dx, dy);
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
-    if (strcmp(action, "press") == 0 || strcmp(action, "release") == 0)
+    if (strcmp(action, "press") == 0 || strcmp(action, "release") == 0 || strcmp(action, "tap") == 0)
     {
-        char button[8];
-        int pressed = strcmp(action, "press") == 0;
+        char button[16];
+        long frames = 1;
         if (!mcp_json_get_string_any(request_json, "button", button, sizeof(button)))
+            snprintf(button, sizeof(button), "left");
         {
-            mcp_json_set_error(error_message, error_size, "missing required string field 'button' (left/right)");
+            char lower[16];
+            lower_copy(button, lower, sizeof(lower));
+            snprintf(button, sizeof(button), "%s", lower);
+        }
+        if (strcmp(button, "left") != 0 && strcmp(button, "right") != 0)
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "button must be left or right");
             return 0;
         }
-        if (strcmp(button, "left") == 0)
-            px68k_frontend_set_mouse_left(pressed);
-        else if (strcmp(button, "right") == 0)
-            px68k_frontend_set_mouse_right(pressed);
-        else
+        if (strcmp(action, "tap") == 0)
         {
-            mcp_json_set_error(error_message, error_size, "button must be left or right");
-            return 0;
+            if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
+            {
+                mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
+                return 0;
+            }
+            set_mouse_button(button, 1);
+            arcl_control_run_frames(l0->control, frames);
+            set_mouse_button(button, 0);
+            used = (size_t)snprintf(result_json, result_size, "{\"action\":\"tap\",\"button\":\"%s\",\"stop_reason\":\"frames\"", button);
+            arcl_control_append_status(l0->control, result_json, result_size, used, frames);
+            return 1;
         }
+        set_mouse_button(button, strcmp(action, "press") == 0);
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"%s\",\"button\":\"%s\"", action, button);
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
-    mcp_json_set_error(error_message, error_size, "action must be move, press, or release");
+    mcp_json_set_error_code(error_message, error_size, "bad_argument", "action must be move, press, release, or tap");
     return 0;
 }
 
@@ -617,94 +721,92 @@ static int handle_joypad(arcl_l0_t *l0, const char *request_json,
     char action[16];
     long port = 0;
     long frames = 1;
-    unsigned id;
+    const joypad_entry_t *entry;
     size_t used;
 
     if (!mcp_json_get_string_any(request_json, "button", button_name, sizeof(button_name)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'button'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'button'");
         return 0;
     }
     if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (press/release/tap)");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'action' (press/release/tap)");
         return 0;
     }
-    mcp_json_get_long_any(request_json, "port", &port);
-    if (port != 0 && port != 1)
+    if (!optional_long(request_json, "port", &port) || (port != 0 && port != 1))
     {
-        mcp_json_set_error(error_message, error_size, "port must be 0 or 1");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "port must be 0 or 1 (0-based)");
         return 0;
     }
-    if (!lookup_joypad(button_name, &id))
+    if (!lookup_joypad(button_name, &entry))
     {
-        mcp_json_set_error(error_message, error_size, "unmapped joypad button name; see x68k_mcp.md for the supported set");
+        char msg[160];
+        snprintf(msg, sizeof(msg), "no joypad button named '%s' (up down left right a b x y l r l2 r2 l3 r3 start select)", button_name);
+        mcp_json_set_error_code(error_message, error_size, "unknown_key", msg);
         return 0;
     }
 
-    if (strcmp(action, "press") == 0)
+    if (strcmp(action, "press") == 0 || strcmp(action, "release") == 0)
     {
-        px68k_frontend_set_joypad((unsigned)port, id, 1);
-        used = (size_t)snprintf(result_json, result_size, "{\"port\":%ld,\"button\":\"%s\",\"action\":\"press\"", port, button_name);
-        arcl_control_append_status(l0->control, result_json, result_size, used, -1);
-        return 1;
-    }
-    if (strcmp(action, "release") == 0)
-    {
-        px68k_frontend_set_joypad((unsigned)port, id, 0);
-        used = (size_t)snprintf(result_json, result_size, "{\"port\":%ld,\"button\":\"%s\",\"action\":\"release\"", port, button_name);
+        px68k_frontend_set_joypad((unsigned)port, entry->id, strcmp(action, "press") == 0);
+        used = (size_t)snprintf(result_json, result_size, "{\"port\":%ld,\"button\":\"%s\",\"action\":\"%s\"",
+                                port, entry->name, action);
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
     if (strcmp(action, "tap") == 0)
     {
-        mcp_json_get_long_any(request_json, "frames", &frames);
-        if (frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
+        if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
         {
-            mcp_json_set_error(error_message, error_size, "frames must be between 1 and 3600");
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
             return 0;
         }
-        px68k_frontend_set_joypad((unsigned)port, id, 1);
+        px68k_frontend_set_joypad((unsigned)port, entry->id, 1);
         arcl_control_run_frames(l0->control, frames);
-        px68k_frontend_set_joypad((unsigned)port, id, 0);
-        used = (size_t)snprintf(result_json, result_size, "{\"port\":%ld,\"button\":\"%s\",\"action\":\"tap\"", port, button_name);
+        px68k_frontend_set_joypad((unsigned)port, entry->id, 0);
+        used = (size_t)snprintf(result_json, result_size,
+                                "{\"port\":%ld,\"button\":\"%s\",\"action\":\"tap\",\"stop_reason\":\"frames\"",
+                                port, entry->name);
         arcl_control_append_status(l0->control, result_json, result_size, used, frames);
         return 1;
     }
-    mcp_json_set_error(error_message, error_size, "action must be press, release, or tap");
+    mcp_json_set_error_code(error_message, error_size, "bad_argument", "action must be press, release, or tap");
     return 0;
 }
 
 static int handle_input_state(arcl_l0_t *l0, char *result_json, size_t result_size)
 {
-    size_t used;
+    size_t used = 0;
     size_t i;
     int first;
     int left, right, pending_dx, pending_dy;
 
-    used = 0;
     mcp_json_appendf(result_json, result_size, &used, "{\"keys\":[");
     first = 1;
     for (i = 0; i < sizeof(KEY_TABLE) / sizeof(KEY_TABLE[0]); i++)
     {
-        if (px68k_frontend_is_key_pressed(KEY_TABLE[i].code))
+        if (KEY_TABLE[i].canonical && px68k_frontend_is_key_pressed(KEY_TABLE[i].code))
         {
             mcp_json_appendf(result_json, result_size, &used, "%s\"%s\"", first ? "" : ",", KEY_TABLE[i].name);
             first = 0;
         }
     }
     mcp_json_appendf(result_json, result_size, &used, "],\"joypad\":[");
-    first = 1;
     for (int port = 0; port < 2; port++)
+    {
+        mcp_json_appendf(result_json, result_size, &used, "%s{\"port\":%d,\"buttons\":[", port ? "," : "", port);
+        first = 1;
         for (i = 0; i < sizeof(JOYPAD_TABLE) / sizeof(JOYPAD_TABLE[0]); i++)
         {
             if (px68k_frontend_get_joypad((unsigned)port, JOYPAD_TABLE[i].id))
             {
-                mcp_json_appendf(result_json, result_size, &used, "%s{\"port\":%d,\"button\":\"%s\"}",
-                                  first ? "" : ",", port, JOYPAD_TABLE[i].name);
+                mcp_json_appendf(result_json, result_size, &used, "%s\"%s\"", first ? "" : ",", JOYPAD_TABLE[i].name);
                 first = 0;
             }
         }
+        mcp_json_appendf(result_json, result_size, &used, "]}");
+    }
     px68k_frontend_get_mouse_state(&left, &right, &pending_dx, &pending_dy);
     mcp_json_appendf(result_json, result_size, &used,
         "],\"mouse\":{\"left\":%s,\"right\":%s,\"pending_dx\":%d,\"pending_dy\":%d}",
@@ -714,325 +816,467 @@ static int handle_input_state(arcl_l0_t *l0, char *result_json, size_t result_si
     return 1;
 }
 
-/* arcl_input_macro: executes each step through the same handlers the
- * single-tool calls use (arcl_common_spec.md 7.7: a composite tool must be
- * decomposable into the single tools it wraps). Stops at the first failed
- * step per 4.5 - the whole point of a macro is that input order matters,
- * so a partially-applied prefix is reported rather than silently skipping
- * or rolling back. */
-static int handle_macro(arcl_l0_t *l0, const char *request_json,
-                         char *result_json, size_t result_size,
-                         char *error_message, size_t error_size)
+/* ---- arcl_input_macro (12.7) ------------------------------------------ */
+
+typedef struct {
+    char tool[64];
+    char *args; /* malloc'd JSON object */
+} macro_step_t;
+
+/* Old step forms: {"op":"key", ...flat args} and {"tool":"arcl_key", ...flat
+ * args}. The canonical form is {"tool":"arcl_key","args":{...}}. */
+static int parse_step(const char *step_json, macro_step_t *step, char *error_message, size_t error_size)
 {
-    const char *p = request_json;
-    const char *steps_start;
-    long total_frames_used = 0;
-    size_t step_count = 0;
-    size_t used;
-    int overall_ok = 1;
-    char step_error[256];
-
-    steps_start = strstr(p, "\"steps\"");
-    if (!steps_start)
+    char name[48];
+    step->args = NULL;
+    if (mcp_json_value_type(step_json) != MCP_JSON_OBJECT)
     {
-        mcp_json_set_error(error_message, error_size, "missing required array field 'steps'");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "a step must be an object {\"tool\":..., \"args\":{...}}");
         return 0;
     }
-    steps_start = strchr(steps_start, '[');
-    if (!steps_start)
+    if (mcp_json_get_string_any(step_json, "tool", name, sizeof(name)))
+        snprintf(step->tool, sizeof(step->tool), "%s", name);
+    else if (mcp_json_get_string_any(step_json, "op", name, sizeof(name)))
+        snprintf(step->tool, sizeof(step->tool), "arcl_%s", name);
+    else
     {
-        mcp_json_set_error(error_message, error_size, "'steps' must be an array");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "a step needs \"tool\" (a tool name) and \"args\"");
         return 0;
     }
-
-    used = 0;
-    mcp_json_appendf(result_json, result_size, &used, "{\"results\":[");
-
+    if (mcp_json_has_key(step_json, "args"))
     {
-        const char *cursor = steps_start + 1;
-        for (;;)
+        const char *v = mcp_json_find(step_json, "args");
+        if (mcp_json_value_type(v) != MCP_JSON_OBJECT)
         {
-            char op[24];
-            /* Sized like a standalone tool call's own result buffer
-             * (mcp_server.c's MCP_RESULT_MAX), not some smaller ad hoc
-             * constant: an "op":"screenshot" step can carry an inline
-             * base64 PNG as large as any standalone arcl_screenshot
-             * response (up to ~1.92MB for the largest allowed crop, see
-             * PX68K_MAX_SCALED_PIXELS above). A too-small buffer here
-             * wouldn't fail loudly - handle_screenshot() would just
-             * silently truncate into invalid JSON, which then gets
-             * embedded verbatim (unescaped) into this tool's own response
-             * below, corrupting the whole tools/call reply. */
-            char *sub_result;
-            char sub_error[256];
-            int depth;
-            const char *step_start;
-            const char *step_end;
-            int step_ok;
-
-            while (*cursor && (*cursor == ' ' || *cursor == '\n' || *cursor == '\r' || *cursor == '\t' || *cursor == ','))
-                cursor++;
-            if (*cursor == ']' || !*cursor)
-                break;
-            if (*cursor != '{')
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "a step's \"args\" must be an object");
+            return 0;
+        }
+        step->args = mcp_json_dup_value(step_json, "args");
+    }
+    else
+    {
+        /* Flat form: the step object minus "tool"/"op" is the arguments. */
+        const char *p = step_json;
+        size_t cap = strlen(step_json) + 3, used = 0;
+        const char *cursor;
+        step->args = (char *)malloc(cap);
+        if (step->args)
+        {
+            mcp_json_appendf(step->args, cap, &used, "{");
+            cursor = strchr(p, '{') + 1;
+            for (;;)
             {
-                mcp_json_set_error(error_message, error_size, "each step must be a JSON object");
-                return 0;
-            }
-            if (step_count >= PX68K_MAX_MACRO_STEPS)
-            {
-                mcp_json_set_error(error_message, error_size, "too many steps; max is 16 per arcl_input_macro call");
-                return 0;
-            }
-
-            step_start = cursor;
-            depth = 0;
-            do
-            {
-                if (*cursor == '"')
-                {
+                const char *key_start, *key_end, *val, *val_end;
+                while (*cursor == ' ' || *cursor == '\t' || *cursor == '\n' || *cursor == '\r' || *cursor == ',')
                     cursor++;
-                    while (*cursor && *cursor != '"')
-                        cursor += (*cursor == '\\' && cursor[1]) ? 2 : 1;
-                    if (*cursor) cursor++;
-                    continue;
-                }
-                if (*cursor == '{') depth++;
-                else if (*cursor == '}') depth--;
-                cursor++;
-            } while (depth > 0 && *cursor);
-            step_end = cursor;
-
-            {
-                size_t step_len = (size_t)(step_end - step_start);
-                char *step_json = (char *)malloc(step_len + 1);
-                if (!step_json)
+                if (*cursor != '"')
+                    break;
+                key_start = cursor;
+                key_end = mcp_json_skip_value(key_start);
+                if (!key_end)
+                    break;
+                val = key_end;
+                while (*val == ' ' || *val == ':' || *val == '\t' || *val == '\n' || *val == '\r')
+                    val++;
+                val_end = mcp_json_skip_value(val);
+                if (!val_end)
+                    break;
+                if (!((key_end - key_start == 6 && strncmp(key_start, "\"tool\"", 6) == 0) ||
+                      (key_end - key_start == 4 && strncmp(key_start, "\"op\"", 4) == 0)))
                 {
-                    mcp_json_set_error(error_message, error_size, "out of memory");
-                    return 0;
+                    if (used > 1)
+                        mcp_json_appendf(step->args, cap, &used, ",");
+                    mcp_json_appendf(step->args, cap, &used, "%.*s:%.*s", (int)(key_end - key_start), key_start,
+                                     (int)(val_end - val), val);
                 }
-                memcpy(step_json, step_start, step_len);
-                step_json[step_len] = '\0';
-
-                if (!mcp_json_get_string_any(step_json, "op", op, sizeof(op)))
-                {
-                    mcp_json_set_error(error_message, error_size, "each step needs a string 'op' field");
-                    free(step_json);
-                    return 0;
-                }
-
-                sub_result = (char *)malloc(PX68K_MACRO_STEP_RESULT_MAX);
-                if (!sub_result)
-                {
-                    mcp_json_set_error(error_message, error_size, "out of memory");
-                    free(step_json);
-                    return 0;
-                }
-
-                sub_error[0] = '\0';
-                if (strcmp(op, "key") == 0)
-                    step_ok = handle_key(l0, step_json, sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error));
-                else if (strcmp(op, "type") == 0)
-                    step_ok = handle_type(l0, step_json, sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error));
-                else if (strcmp(op, "mouse") == 0)
-                    step_ok = handle_mouse(l0, step_json, sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error));
-                else if (strcmp(op, "joypad") == 0)
-                    step_ok = handle_joypad(l0, step_json, sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error));
-                else if (strcmp(op, "clear_input") == 0)
-                    step_ok = handle_clear_input(l0, sub_result, PX68K_MACRO_STEP_RESULT_MAX);
-                else if (strcmp(op, "screenshot") == 0)
-                    step_ok = handle_screenshot(l0, step_json, sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error));
-                else if (strcmp(op, "run") == 0)
-                {
-                    long frames = 1;
-                    mcp_json_get_long_any(step_json, "frames", &frames);
-                    if (frames < 1 || frames > PX68K_MAX_MACRO_TOTAL_FRAMES)
-                    {
-                        strncpy(sub_error, "frames must be between 1 and 10000", sizeof(sub_error) - 1);
-                        step_ok = 0;
-                    }
-                    else if (total_frames_used + frames > PX68K_MAX_MACRO_TOTAL_FRAMES)
-                    {
-                        strncpy(sub_error, "macro would exceed the 10000 total-frame budget", sizeof(sub_error) - 1);
-                        step_ok = 0;
-                    }
-                    else
-                    {
-                        size_t n = 0;
-                        arcl_control_run_frames(l0->control, frames);
-                        mcp_json_appendf(sub_result, PX68K_MACRO_STEP_RESULT_MAX, &n, "{\"op\":\"run\"");
-                        arcl_control_append_status(l0->control, sub_result, PX68K_MACRO_STEP_RESULT_MAX, n, frames);
-                        total_frames_used += frames;
-                        step_ok = 1;
-                    }
-                }
-                else
-                {
-                    strncpy(sub_error, "unknown macro step op", sizeof(sub_error) - 1);
-                    step_ok = 0;
-                }
-
-                free(step_json);
+                cursor = val_end;
             }
-
-            mcp_json_appendf(result_json, result_size, &used, "%s{\"op\":\"%s\",\"ok\":%s,\"result\":%s}",
-                              step_count == 0 ? "" : ",", op, step_ok ? "true" : "false",
-                              step_ok ? sub_result : "null");
-            free(sub_result);
-            step_count++;
-
-            if (!step_ok)
-            {
-                strncpy(step_error, sub_error[0] ? sub_error : "step failed", sizeof(step_error) - 1);
-                overall_ok = 0;
-                break;
-            }
+            mcp_json_appendf(step->args, cap, &used, "}");
         }
     }
-
-    mcp_json_appendf(result_json, result_size, &used,
-        "],\"steps_completed\":%zu,\"steps_ok\":%s", step_count, overall_ok ? "true" : "false");
-    arcl_control_append_status(l0->control, result_json, result_size, used, -1);
-
-    if (!overall_ok)
+    if (!step->args)
     {
-        /* result_json is fully populated (steps_completed, results[], ...)
-         * even though this returns failure: mcp_server.c's send_tool_error
-         * attaches it as structuredContent alongside isError:true, so
-         * 4.5's "show how far it got" requirement is met without having to
-         * report a partial macro as a false success. */
-        mcp_json_set_error(error_message, error_size, step_error);
+        mcp_json_set_error_code(error_message, error_size, "internal", "out of memory");
         return 0;
     }
     return 1;
 }
 
-/* start/stop/status around frontend_core's independent audio capture
- * buffer (frontend_core.h) - x68k_mcp.md 6.4/Phase4. Typical use: start,
- * arcl_run some frames, stop (optionally with `path` to save a WAV).
- * Peak/RMS are computed over the whole captured clip, combining both
- * stereo channels into one flat sample stream. */
+/* Frames a step will advance, for the macro's frame budget (checked before
+ * anything runs). */
+static long step_frames(const macro_step_t *step)
+{
+    long frames = 1;
+    char action[16];
+    if (strcmp(step->tool, "arcl_run") == 0)
+    {
+        mcp_json_get_long_any(step->args, "frames", &frames);
+        return frames;
+    }
+    if (strcmp(step->tool, "arcl_type") == 0)
+    {
+        char text[PX68K_MAX_TYPE_CHARS + 1];
+        long hold = 2;
+        mcp_json_get_long_any(step->args, "frames", &hold);
+        if (!mcp_json_get_string_any(step->args, "text", text, sizeof(text)))
+            return 0;
+        return (long)strlen(text) * (hold + 2);
+    }
+    if ((strcmp(step->tool, "arcl_key") == 0 || strcmp(step->tool, "arcl_joypad") == 0 ||
+         strcmp(step->tool, "arcl_mouse") == 0) &&
+        mcp_json_get_string_any(step->args, "action", action, sizeof(action)) && strcmp(action, "tap") == 0)
+    {
+        mcp_json_get_long_any(step->args, "frames", &frames);
+        return frames;
+    }
+    return 0;
+}
+
+static int handle_macro(arcl_l0_t *l0, const char *request_json,
+                         char *result_json, size_t result_size,
+                         char *error_message, size_t error_size)
+{
+    macro_step_t steps[PX68K_MAX_MACRO_STEPS];
+    size_t step_count = 0;
+    const char *cursor = mcp_json_find(request_json, "steps");
+    const char *elem;
+    size_t elem_len;
+    int r;
+    long budget = 0;
+    size_t i;
+    size_t used = 0;
+    unsigned long long frame_before, frame_after;
+    char step_error[1024];
+    long failed_step = -1;
+    size_t completed = 0;
+    char *sub_result = NULL;
+    int ok = 1;
+
+    if (!cursor || mcp_json_value_type(cursor) != MCP_JSON_ARRAY)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required array field 'steps'");
+        return 0;
+    }
+    if (!l0->step_call || !l0->step_check)
+    {
+        mcp_json_set_error_code(error_message, error_size, "unsupported", "macros are not available in this mode");
+        return 0;
+    }
+
+    /* Validate every step before running any (12.7): structure, tool,
+     * argument types, step count and the frame budget. */
+    step_error[0] = '\0';
+    while ((r = mcp_json_array_next(&cursor, &elem, &elem_len)) == 1)
+    {
+        char *one;
+        if (step_count >= PX68K_MAX_MACRO_STEPS)
+        {
+            failed_step = (long)step_count;
+            mcp_json_set_error_code(step_error, sizeof(step_error), "limit_exceeded", "too many steps; at most 16 per arcl_input_macro call");
+            break;
+        }
+        one = (char *)malloc(elem_len + 1);
+        if (!one)
+        {
+            failed_step = (long)step_count;
+            mcp_json_set_error_code(step_error, sizeof(step_error), "internal", "out of memory");
+            break;
+        }
+        memcpy(one, elem, elem_len);
+        one[elem_len] = '\0';
+        if (!parse_step(one, &steps[step_count], step_error, sizeof(step_error)))
+        {
+            free(one);
+            failed_step = (long)step_count;
+            break;
+        }
+        free(one);
+        step_count++;
+        if (!l0->step_check(l0->step_userdata, steps[step_count - 1].tool, steps[step_count - 1].args,
+                            step_error, sizeof(step_error)))
+        {
+            failed_step = (long)step_count - 1;
+            break;
+        }
+        budget += step_frames(&steps[step_count - 1]);
+        if (budget > PX68K_MAX_MACRO_TOTAL_FRAMES)
+        {
+            failed_step = (long)step_count - 1;
+            mcp_json_set_error_code(step_error, sizeof(step_error), "limit_exceeded",
+                "the steps would advance more than 10000 frames in total");
+            break;
+        }
+    }
+    if (r < 0 && failed_step < 0)
+    {
+        failed_step = (long)step_count;
+        mcp_json_set_error_code(step_error, sizeof(step_error), "bad_argument", "malformed steps array");
+    }
+
+    frame_before = current_frame(l0);
+    mcp_json_appendf(result_json, result_size, &used, "{\"results\":[");
+    if (failed_step < 0)
+    {
+        sub_result = (char *)malloc(PX68K_MACRO_STEP_RESULT_MAX);
+        if (!sub_result)
+        {
+            failed_step = 0;
+            mcp_json_set_error_code(step_error, sizeof(step_error), "internal", "out of memory");
+        }
+    }
+    if (failed_step < 0)
+    {
+        for (i = 0; i < step_count; i++)
+        {
+            char sub_error[1024];
+            sub_error[0] = '\0';
+            sub_result[0] = '\0';
+            if (!l0->step_call(steps[i].tool, steps[i].args, l0->step_userdata,
+                               sub_result, PX68K_MACRO_STEP_RESULT_MAX, sub_error, sizeof(sub_error)))
+            {
+                failed_step = (long)i;
+                snprintf(step_error, sizeof(step_error), "%s", sub_error[0] ? sub_error : "internal: step failed");
+                break;
+            }
+            if (!mcp_json_validate(sub_result))
+            {
+                failed_step = (long)i;
+                mcp_json_set_error_code(step_error, sizeof(step_error), "internal", "a step produced an invalid reply");
+                break;
+            }
+            mcp_json_appendf(result_json, result_size, &used, "%s%s", completed ? "," : "", sub_result);
+            completed++;
+        }
+    }
+    free(sub_result);
+    for (i = 0; i < step_count; i++)
+        free(steps[i].args);
+
+    frame_after = current_frame(l0);
+    mcp_json_appendf(result_json, result_size, &used, "],\"steps_completed\":%zu,\"frames_used\":%llu",
+                     completed, frame_after - frame_before);
+    if (failed_step >= 0)
+    {
+        char code[32];
+        const char *msg = mcp_json_split_error(step_error, code, sizeof(code), "bad_argument");
+        char *quoted = mcp_json_quote_alloc(msg);
+        mcp_json_appendf(result_json, result_size, &used,
+                         ",\"failed_step\":%ld,\"error\":{\"code\":\"%s\",\"message\":%s}",
+                         failed_step, code, quoted ? quoted : "\"\"");
+        free(quoted);
+        mcp_json_set_error_code(error_message, error_size, code, msg);
+        ok = 0;
+    }
+    if (used >= result_size)
+    {
+        /* Should not happen with the sizes above; never emit truncated JSON. */
+        result_json[0] = '\0';
+        mcp_json_set_error_code(error_message, error_size, "limit_exceeded", "the macro's reply is too large");
+        return 0;
+    }
+    arcl_control_append_status(l0->control, result_json, result_size, used, -1);
+    return ok;
+}
+
+/* ---- arcl_audio_record (12.8) ----------------------------------------- */
+
+typedef struct {
+    long peak;
+    double rms;
+    int silent;
+    long long first_sound; /* sample frame index, -1 when silent */
+} audio_stats_t;
+
+static void audio_stats(const int16_t *data, size_t frames, audio_stats_t *st)
+{
+    size_t i;
+    double sum_sq = 0.0;
+    st->peak = 0;
+    st->first_sound = -1;
+    for (i = 0; i < frames * 2; i++)
+    {
+        long v = data ? data[i] : 0;
+        long a = v < 0 ? -v : v;
+        if (a > st->peak) st->peak = a;
+        if (st->first_sound < 0 && a >= PX68K_AUDIO_SILENCE_PEAK)
+            st->first_sound = (long long)(i / 2);
+        sum_sq += (double)v * (double)v;
+    }
+    st->rms = frames > 0 ? sqrt(sum_sq / (double)(frames * 2)) : 0.0;
+    st->silent = st->peak < PX68K_AUDIO_SILENCE_PEAK;
+}
+
+/* Writes the WAV to `path` (already resolved) and/or attaches it as an MCP
+ * audio block. */
+static int audio_outputs(const int16_t *data, size_t frames, const char *path, int want_inline,
+                         char *error_message, size_t error_size)
+{
+    uint8_t *wav_data = NULL;
+    size_t wav_size = 0;
+    if (!path && !want_inline)
+        return 1;
+    if (!data || frames == 0 ||
+        !px68k_encode_wav_s16_stereo(data, frames, PX68K_AUDIO_SAMPLE_RATE, &wav_data, &wav_size))
+    {
+        if (!path)
+            return 1; /* nothing recorded: no audio block */
+        mcp_json_set_error_code(error_message, error_size, "internal", "failed to encode WAV (nothing recorded?)");
+        return 0;
+    }
+    if (path)
+    {
+        FILE *fp = fopen(path, "wb");
+        if (!fp || fwrite(wav_data, 1, wav_size, fp) != wav_size)
+        {
+            if (fp) fclose(fp);
+            free(wav_data);
+            mcp_json_set_error_code(error_message, error_size, "internal", "failed to write WAV to path");
+            return 0;
+        }
+        fclose(fp);
+    }
+    if (want_inline)
+    {
+        size_t b64_needed = px68k_base64_encoded_size(wav_size);
+        char *b64 = (char *)malloc(b64_needed);
+        if (!b64 || !px68k_base64_encode(wav_data, wav_size, b64, b64_needed) ||
+            !mcp_server_attach_content("audio", "audio/wav", b64))
+        {
+            free(b64);
+            free(wav_data);
+            mcp_json_set_error_code(error_message, error_size, "internal", "out of memory for the audio block");
+            return 0;
+        }
+        free(b64);
+    }
+    free(wav_data);
+    return 1;
+}
+
 static int handle_audio_record(arcl_l0_t *l0, const char *request_json,
                                 char *result_json, size_t result_size,
                                 char *error_message, size_t error_size)
 {
     char action[16];
-    size_t used;
+    size_t used = 0;
+    char requested_path[1024];
+    char path[1100];
+    int have_path = mcp_json_get_string_any(request_json, "path", requested_path, sizeof(requested_path));
+    int want_inline = 0;
+    int have_action = mcp_json_get_string_any(request_json, "action", action, sizeof(action));
+    int have_frames = mcp_json_has_key(request_json, "frames");
 
-    if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
+    mcp_json_get_bool_any(request_json, "inline", &want_inline);
+    if (have_action && have_frames)
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (start/stop/status)");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "give frames (record while advancing) or the old action, not both");
         return 0;
     }
+    if (!have_action && !have_frames)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required integer field 'frames'");
+        return 0;
+    }
+    if (have_path && (have_frames || strcmp(action, "stop") == 0) &&
+        !arcl_paths_resolve(requested_path, 1, 0, path, sizeof(path), error_message, error_size))
+        return 0;
 
+    if (have_frames)
+    {
+        long frames = 0;
+        int16_t *data = NULL;
+        size_t sample_frames = 0;
+        int truncated = 0;
+        audio_stats_t st;
+        if (!mcp_json_get_long_any(request_json, "frames", &frames) || frames < 1 || frames > PX68K_AUDIO_MAX_FRAMES)
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3300 (60 seconds of audio)");
+            return 0;
+        }
+        px68k_frontend_audio_capture_start();
+        arcl_control_run_frames(l0->control, frames);
+        px68k_frontend_audio_capture_stop(&data, &sample_frames, &truncated);
+        audio_stats(data, sample_frames, &st);
+        if (!audio_outputs(data, sample_frames, have_path ? path : NULL, want_inline, error_message, error_size))
+        {
+            free(data);
+            return 0;
+        }
+        free(data);
+        mcp_json_appendf(result_json, result_size, &used,
+            "{\"stop_reason\":\"frames\",\"peak\":%ld,\"rms\":%.2f,\"silent\":%s,", st.peak, st.rms, st.silent ? "true" : "false");
+        if (st.first_sound >= 0)
+            mcp_json_appendf(result_json, result_size, &used, "\"first_sound_sample\":%lld,", st.first_sound);
+        else
+            mcp_json_appendf(result_json, result_size, &used, "\"first_sound_sample\":null,");
+        mcp_json_appendf(result_json, result_size, &used, "\"rate\":%d,\"channels\":2,\"samples\":%zu,\"truncated\":%s",
+                         PX68K_AUDIO_SAMPLE_RATE, sample_frames, truncated ? "true" : "false");
+        if (have_path)
+        {
+            char *quoted_path = mcp_json_quote_alloc(path);
+            mcp_json_appendf(result_json, result_size, &used, ",\"path\":%s", quoted_path ? quoted_path : "\"\"");
+            free(quoted_path);
+        }
+        arcl_control_append_status(l0->control, result_json, result_size, used, frames);
+        return 1;
+    }
+
+    /* Deprecated start/stop/status form (does not advance the machine). */
     if (strcmp(action, "start") == 0)
     {
         px68k_frontend_audio_capture_start();
         used = (size_t)snprintf(result_json, result_size,
-                                 "{\"action\":\"start\",\"sample_rate\":%d,\"cap_seconds\":%d",
+                                 "{\"action\":\"start\",\"rate\":%d,\"cap_seconds\":%d",
                                  PX68K_AUDIO_SAMPLE_RATE, PX68K_AUDIO_CAP_SECONDS);
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
-
     if (strcmp(action, "status") == 0)
     {
         int active, truncated;
         size_t frames;
         px68k_frontend_audio_capture_status(&active, &frames, &truncated);
         used = (size_t)snprintf(result_json, result_size,
-            "{\"action\":\"status\",\"active\":%s,\"frames\":%zu,\"seconds\":%.3f,\"truncated\":%s",
+            "{\"action\":\"status\",\"active\":%s,\"samples\":%zu,\"seconds\":%.3f,\"truncated\":%s",
             active ? "true" : "false", frames, (double)frames / PX68K_AUDIO_SAMPLE_RATE,
             truncated ? "true" : "false");
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
-
     if (strcmp(action, "stop") == 0)
     {
         int16_t *data = NULL;
         size_t frames = 0;
         int truncated = 0;
-        char path[1024];
-        int have_path = mcp_json_get_string_any(request_json, "path", path, sizeof(path));
-        int want_inline = 0;
-        mcp_json_get_bool_any(request_json, "inline", &want_inline);
-
+        audio_stats_t st;
         px68k_frontend_audio_capture_stop(&data, &frames, &truncated);
-
+        audio_stats(data, frames, &st);
+        if (!audio_outputs(data, frames, have_path ? path : NULL, want_inline, error_message, error_size))
         {
-            size_t i;
-            long peak = 0;
-            double sum_sq = 0.0;
-            for (i = 0; i < frames * 2; i++)
-            {
-                long v = data ? data[i] : 0;
-                long a = v < 0 ? -v : v;
-                if (a > peak) peak = a;
-                sum_sq += (double)v * (double)v;
-            }
-            {
-                double rms = frames > 0 ? sqrt(sum_sq / (double)(frames * 2)) : 0.0;
-                int silent = peak < PX68K_AUDIO_SILENCE_PEAK;
-
-                uint8_t *wav_data = NULL;
-                size_t wav_size = 0;
-                int have_wav = (data && frames > 0 &&
-                                 px68k_encode_wav_s16_stereo(data, frames, PX68K_AUDIO_SAMPLE_RATE, &wav_data, &wav_size));
-
-                if (have_path)
-                {
-                    if (!have_wav)
-                    {
-                        free(data);
-                        mcp_json_set_error(error_message, error_size, "failed to encode WAV");
-                        return 0;
-                    }
-                    {
-                        FILE *fp = fopen(path, "wb");
-                        if (!fp || fwrite(wav_data, 1, wav_size, fp) != wav_size)
-                        {
-                            if (fp) fclose(fp);
-                            free(wav_data);
-                            free(data);
-                            mcp_json_set_error(error_message, error_size, "failed to write WAV to path");
-                            return 0;
-                        }
-                        fclose(fp);
-                    }
-                }
-
-                used = (size_t)snprintf(result_json, result_size,
-                    "{\"action\":\"stop\",\"frames\":%zu,\"seconds\":%.3f,\"truncated\":%s,"
-                    "\"peak\":%ld,\"rms\":%.2f,\"silent\":%s",
-                    frames, (double)frames / PX68K_AUDIO_SAMPLE_RATE, truncated ? "true" : "false",
-                    peak, rms, silent ? "true" : "false");
-                if (have_path)
-                {
-                    char quoted_path[1200];
-                    mcp_json_write_quoted(path, quoted_path, sizeof(quoted_path));
-                    used += (size_t)snprintf(result_json + used, result_size - used, ",\"path\":%s", quoted_path);
-                }
-                if (want_inline && have_wav && used < result_size)
-                {
-                    size_t b64_needed = px68k_base64_encoded_size(wav_size);
-                    char *b64 = (char *)malloc(b64_needed);
-                    if (b64 && px68k_base64_encode(wav_data, wav_size, b64, b64_needed))
-                    {
-                        int n = snprintf(result_json + used, result_size - used, ",\"audio_wav_base64\":\"%s\"", b64);
-                        if (n > 0) used += (size_t)n;
-                    }
-                    free(b64);
-                }
-                free(wav_data);
-            }
+            free(data);
+            return 0;
         }
         free(data);
+        mcp_json_appendf(result_json, result_size, &used,
+            "{\"action\":\"stop\",\"samples\":%zu,\"seconds\":%.3f,\"truncated\":%s,\"rate\":%d,"
+            "\"peak\":%ld,\"rms\":%.2f,\"silent\":%s",
+            frames, (double)frames / PX68K_AUDIO_SAMPLE_RATE, truncated ? "true" : "false",
+            PX68K_AUDIO_SAMPLE_RATE, st.peak, st.rms, st.silent ? "true" : "false");
+        if (st.first_sound >= 0)
+            mcp_json_appendf(result_json, result_size, &used, ",\"first_sound_sample\":%lld", st.first_sound);
+        else
+            mcp_json_appendf(result_json, result_size, &used, ",\"first_sound_sample\":null");
+        if (have_path)
+        {
+            char *quoted_path = mcp_json_quote_alloc(path);
+            mcp_json_appendf(result_json, result_size, &used, ",\"path\":%s", quoted_path ? quoted_path : "\"\"");
+            free(quoted_path);
+        }
         arcl_control_append_status(l0->control, result_json, result_size, used, -1);
         return 1;
     }
 
-    mcp_json_set_error(error_message, error_size, "action must be start, stop, or status");
+    mcp_json_set_error_code(error_message, error_size, "bad_argument", "action must be start, stop, or status");
     return 0;
 }
 
@@ -1064,6 +1308,6 @@ int arcl_l0_call(const char *name, const char *request_json, void *userdata,
     if (strcmp(name, "arcl_audio_record") == 0)
         return handle_audio_record(l0, request_json, result_json, result_size, error_message, error_size);
 
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown L0 tool");
     return 0;
 }

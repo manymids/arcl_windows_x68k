@@ -29,6 +29,10 @@
 #include "mcp_json.h"
 #include "mcp_server.h"
 #include "png_write.h"
+#include "arcl_paths.h"
+
+#define ARCL_SERVER_NAME "px68k-arcl"
+#define ARCL_SERVER_VERSION "0.6.0"
 
 typedef struct {
     const char *content_path;
@@ -42,17 +46,27 @@ typedef struct {
     int ram_mb;    /* 0 = unset, keep the core's own default (2MB) */
     const char *cpu_type; /* NULL = default ("68000"), or "68030" / "68040" */
     int ext_mem;          /* 0 = off, 1 = TS-6BE16 (16MB), 2 = 256MB */
+    const char *state_dir;            /* --arcl-state-dir; NULL = arcl-state beside the exe */
+    const char *allow_roots[16];      /* --arcl-allow-root (repeatable) */
+    int allow_root_count;
 } px68k_args_t;
+
+/* Tool tables (arcl_common_spec.md v0.6). Common tools' descriptions start
+ * with "Common (arcl)", machine-specific ones with "Machine-specific
+ * (x68k)" (7.5). The inputSchema "type" of every argument is enforced by
+ * mcp_server.c (a wrong type is JSON-RPC -32602); ranges and enums are
+ * checked by the handlers (error code bad_argument). Old argument names
+ * that are still accepted (bp_id, data_hex, snapshot_name, op steps) are
+ * listed so the type check lets them through, marked deprecated. */
 
 static const mcp_tool_definition_t g_control_tools[] = {
     { "arcl_run",
-      "Common (arcl) Control. Advances the machine by up to `frames` and returns paused. If `text_match` is given "
-      "(requires L1) it also stops as soon as that substring appears anywhere in the decoded console; if "
-      "`until_break` is true (requires L2) it also stops as soon as an active arcl_breakpoint entry fires - "
-      "whichever condition comes first. stop_reason is \"frames\", \"text_match\" (with matched_line), or "
-      "\"breakpoint\" (with a breakpoint object: type/pc/address/value/is_write/length) accordingly. Breakpoint "
-      "stop granularity is frame-level, not instruction-level (x68k_mcp.md 6.3 - the C68K backend can't stop "
-      "mid-instruction). frames_used may be less than the requested frames when a stop condition fires early.",
+      "Common (arcl) Control. Advances the machine by `frames` (1-36000, default 1) and returns paused, with "
+      "frames_used and stop_reason (\"frames\", \"text_match\", \"breakpoint\"). text_match (needs l1) stops when "
+      "that text newly appears on the decoded console - text already on screen when the call starts does not "
+      "match. until_break (needs l2, default false) stops on an arcl_breakpoint hit and reports `break` "
+      "(id, type, pc, address, size, value, is_write, description). Without it a hit does not stop the run. Stops are "
+      "frame-granular: the C68K core cannot stop mid-frame.",
       "{\"type\":\"object\",\"properties\":{"
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":36000},"
       "\"text_match\":{\"type\":\"string\"},"
@@ -61,22 +75,36 @@ static const mcp_tool_definition_t g_control_tools[] = {
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
     { "arcl_resume", "Common (arcl) Control. Start continuous emulation; call arcl_pause before taking deterministic actions.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
-    { "arcl_status", "Common (arcl) Control. Read machine identity, frame number, and running or paused state.",
+    { "arcl_status",
+      "Common (arcl) Control. Machine id, frame, running/paused state, arcl_spec \"0.6\", server, enabled layers, "
+      "fps of the real machine, current screen size, optional features and the machine configuration.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
     { "arcl_reset", "Common (arcl) Control. Reset the X68000 core and return paused at frame zero.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
-    { "arcl_save_state", "Common (arcl) Control. Save the current paused state in an in-memory slot.",
-      "{\"type\":\"object\",\"properties\":{\"slot\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"additionalProperties\":false}", 0 },
-    { "arcl_load_state", "Common (arcl) Control. Restore an in-memory save-state slot and its frame number.",
-      "{\"type\":\"object\",\"properties\":{\"slot\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":9}},\"additionalProperties\":false}", 0 }
+    { "arcl_save_state",
+      "Common (arcl) Control. Saves the whole machine state (and the frame number) to a file that survives the "
+      "process. `slot` is a name ([A-Za-z0-9_-]{1,64}) stored as <slot>.x68s in the server's state folder "
+      "(--arcl-state-dir, default arcl-state beside the exe); an integer 0-9 is taken as the name \"0\"..\"9\". "
+      "Or give `path`, a file inside an --arcl-allow-root folder. Saving to an existing name overwrites it. "
+      "Pauses the machine.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"slot\":{\"description\":\"slot name [A-Za-z0-9_-]{1,64} (integer 0-9 accepted as \\\"0\\\"..\\\"9\\\")\"},"
+      "\"path\":{\"type\":\"string\"}},\"additionalProperties\":false}", 0 },
+    { "arcl_load_state",
+      "Common (arcl) Control. Restores a state saved by arcl_save_state from `slot` (a name, see arcl_save_state) "
+      "or `path`, including its frame number. A name that was never saved is not_found. Leaves the machine paused.",
+      "{\"type\":\"object\",\"properties\":{"
+      "\"slot\":{\"description\":\"slot name [A-Za-z0-9_-]{1,64} (integer 0-9 accepted as \\\"0\\\"..\\\"9\\\")\"},"
+      "\"path\":{\"type\":\"string\"}},\"additionalProperties\":false}", 0 }
 };
 
 static const mcp_tool_definition_t g_l0_tools[] = {
     { "arcl_screenshot",
-      "Common (arcl) L0 Observation. Returns the current framebuffer, optionally cropped to x/y/w/h and scaled by "
-      "an integer factor (nearest-neighbor only - no interpolation, so no colors are invented). A 256x256 screen "
-      "with a 16x16 sprite cannot be judged at 1x scale; crop and scale before deciding whether a sprite is "
-      "correct. grid draws magenta gridlines every N source dots (requires scale>=2). Does not advance the machine.",
+      "Common (arcl) L0 Observation. The current frame as an MCP image block (PNG), optionally cropped to "
+      "x/y/w/h (all four or none) and scaled by an integer factor (nearest neighbour, no invented colors). A "
+      "256x256 screen with a 16x16 sprite cannot be judged at 1x: crop and scale first. grid draws magenta lines "
+      "every N source dots (needs scale>=2). Output is capped at 480000 pixels. inline:false leaves the image "
+      "out; path also writes the PNG (inside an --arcl-allow-root folder). Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"x\":{\"type\":\"integer\",\"minimum\":0},\"y\":{\"type\":\"integer\",\"minimum\":0},"
       "\"w\":{\"type\":\"integer\",\"minimum\":1},\"h\":{\"type\":\"integer\",\"minimum\":1},"
@@ -85,9 +113,13 @@ static const mcp_tool_definition_t g_l0_tools[] = {
       "\"path\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_key",
-      "Common (arcl) L0 Action. press/release hold or release one key on the emulated keyboard; tap holds it for "
-      "frames (default 1) and advances the machine, returning frames_used. F12 and ScrollLock are blocked here "
-      "because the core reacts to them itself (built-in menu, MIDI toggle); use the host GUI for those.",
+      "Common (arcl) L0 Action. press/release one key, or tap: hold it for exactly `frames` frames (default 1), "
+      "then release (frames_used == frames). Key names are case-insensitive; replies use the canonical lower-case "
+      "name. Common names: a-z 0-9 return(enter) space escape(esc) backspace(bs) tab shift ctrl up down left right "
+      "home insert(ins) delete(del) f1-f10 minus caret(equal) comma period slash semicolon colon at leftbracket "
+      "rightbracket backslash underscore. X68000 keys: rollup rolldown undo help clr capslock kigou break opt1 "
+      "opt2 kp0-kp9 kp_period kp_enter kp_plus kp_minus kp_multiply kp_divide kp_equals. Not reachable on this "
+      "core: xf1-xf5 kana romaji code hiragana zenkaku copy; f12 (core menu) and touroku (MIDI toggle) are refused.",
       "{\"type\":\"object\",\"properties\":{"
       "\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"press\",\"release\",\"tap\"]},"
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},"
@@ -99,92 +131,91 @@ static const mcp_tool_definition_t g_l0_tools[] = {
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_type",
-      "Common (arcl) L0 Action. Types an ASCII string one character at a time (each char held for `frames`, "
-      "default 2, with a 1-frame gap between characters so repeats register as separate keystrokes). "
-      "Uppercase letters and shifted symbols hold LSHIFT alongside the base key, exactly like a physical "
-      "keyboard. Fails atomically (nothing is typed) if any character has no mapped key - '%' has none on "
-      "this keyboard model. Advances the machine and returns frames_used.",
+      "Common (arcl) L0 Action. Types ASCII text one character at a time: each held for `frames` (default 2) "
+      "plus a 1-frame gap, shifted characters with SHIFT held a frame first, like a real keyboard. Characters "
+      "with no key on this keyboard (^ _ ~ and non-ASCII) are skipped. Reply: typed, dropped, frames_used.",
       "{\"type\":\"object\",\"properties\":{"
       "\"text\":{\"type\":\"string\",\"maxLength\":256},"
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},"
       "\"required\":[\"text\"],\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_mouse",
-      "Common (arcl) L0 Action. move accumulates a relative (dx,dy) that is delivered to the guest on the "
-      "next frame actually run (see arcl_input_state's pending_dx/dy); press/release hold or release a "
-      "button. Does not itself advance the machine.",
+      "Common (arcl) L0 Action. move adds a relative (dx,dy) delivered on the next frame run (does not advance "
+      "time); press/release hold or release `button` (left/right); tap holds the button for `frames` (default 1) "
+      "frames and releases it, returning frames_used.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"action\":{\"type\":\"string\",\"enum\":[\"move\",\"press\",\"release\"]},"
+      "\"action\":{\"type\":\"string\",\"enum\":[\"move\",\"press\",\"release\",\"tap\"]},"
       "\"dx\":{\"type\":\"integer\"},\"dy\":{\"type\":\"integer\"},"
-      "\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\"]}},"
+      "\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\"]},"
+      "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},"
       "\"required\":[\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_joypad",
-      "Common (arcl) L0 Action. press/release hold or release one button on the emulated joypad (port 0 or "
-      "1, default 0); tap holds it for frames (default 1) and advances the machine, returning frames_used.",
+      "Common (arcl) L0 Action. press/release one button on joypad `port` (0-based: 0 or 1, default 0); tap holds "
+      "it for exactly `frames` frames (default 1). Buttons (case-insensitive): up down left right a b, plus x y "
+      "l r l2 r2 l3 r3 start select.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"port\":{\"type\":\"integer\",\"enum\":[0,1]},\"button\":{\"type\":\"string\"},"
+      "\"port\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":1},\"button\":{\"type\":\"string\"},"
       "\"action\":{\"type\":\"string\",\"enum\":[\"press\",\"release\",\"tap\"]},"
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},"
       "\"required\":[\"button\",\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_input_state",
-      "Common (arcl) L0 Observation. Reports every currently-held key and joypad button and the mouse "
-      "button/pending-motion state, so a press that silently didn't take (or a release that didn't clear) "
-      "can be confirmed directly instead of inferred from the screen. Does not advance the machine.",
+      "Common (arcl) L0 Observation. Held keys (`keys`, canonical names), held joypad buttons per port "
+      "(`joypad`: [{port, buttons:[...]}]) and mouse buttons/pending motion (`mouse`). Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_input_macro",
-      "Common (arcl) L0 Action. Runs up to 16 steps in one call, each shaped exactly like the matching "
-      "single tool's arguments plus an \"op\" field (key/type/mouse/joypad/clear_input/screenshot/run). "
-      "Stops at the first failed step and reports how many completed (steps_completed) rather than rolling "
-      "back or silently skipping - see arcl_common_spec.md 4.5. Total frames across all run/tap/type steps "
-      "is capped at 10000.",
+      "Common (arcl) L0 Action. Runs up to 16 steps in one call. Each step is {\"tool\": <name>, \"args\": {...}} "
+      "with args exactly as that tool takes them; tools: arcl_key arcl_type arcl_mouse arcl_joypad "
+      "arcl_clear_input arcl_run arcl_screenshot arcl_console_read arcl_input_state arcl_status. Every step is "
+      "checked before any runs. Reply: steps_completed, frames_used (total), results (each step's reply); on a "
+      "failure also failed_step (0-based) and error, with the steps before it already done. At most 10000 frames "
+      "per macro.",
       "{\"type\":\"object\",\"properties\":{"
       "\"steps\":{\"type\":\"array\",\"maxItems\":16,\"items\":{\"type\":\"object\"}}},"
       "\"required\":[\"steps\"],\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_audio_record",
-      "Common (arcl) L0 Observation/Control. start begins capturing audio (independent of any playback path, "
-      "44100Hz stereo s16, capped at 60s - further samples are dropped once full, reported via `truncated`); "
-      "stop ends capture and reports frames/seconds/peak/rms/silent (peak < 256 out of 32767 counts as silent), "
-      "optionally writing a WAV to `path` and/or including it inline as base64 (`inline`, default false - can "
-      "be large); status reports without stopping. Typical use: start, arcl_run some frames, stop. Does not "
-      "itself advance the machine.",
+      "Common (arcl) L0 Observation. Records the machine's audio (44100 Hz stereo, independent of playback) while "
+      "advancing `frames` frames, then reports frames_used, peak, rms, silent (peak < 256 of 32767), "
+      "first_sound_sample (first sample frame at or above that level, null when silent), rate and samples (sample "
+      "frames). path writes a WAV (inside an --arcl-allow-root folder); inline adds it as an MCP audio block. The "
+      "older start/stop/status `action` form is still accepted (capped at 60 s).",
       "{\"type\":\"object\",\"properties\":{"
-      "\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"status\"]},"
+      "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":36000},"
+      "\"action\":{\"type\":\"string\",\"enum\":[\"start\",\"stop\",\"status\"],\"description\":\"deprecated start/stop/status form\"},"
       "\"path\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}},"
-      "\"required\":[\"action\"],\"additionalProperties\":false}",
+      "\"additionalProperties\":false}",
       MCP_LAYER_L0 }
 };
 
 static const mcp_tool_definition_t g_l1_tools[] = {
     { "arcl_console_read",
-      "Common (arcl) L1 Observation. Decodes the visible text screen to UTF-8 by matching each 8x16 cell against "
-      "the CG ROM's half-width font (x68k_mcp.md 6.2/6.1.1). Full-width (Kanji) cells and anything else that "
-      "doesn't match render as '?'; truly blank cells render as ' '. Does not advance the machine.",
+      "Common (arcl) L1 Observation. The visible text screen as `lines` (UTF-8 strings, trailing spaces trimmed; "
+      "the last line is the function-key bar), also joined as `text`, decoded by matching each 8x16 cell against "
+      "the CG ROM half-width font. Kanji and other unmatched cells read as '?'. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L1 },
     { "arcl_command",
-      "Common (arcl) L1 composite. Types `command` (via arcl_type), confirms the echoed prompt, sends RETURN, "
-      "then advances the machine (polling in small batches, capped at 6000 frames) until the same prompt "
-      "reappears on the current line. Returns the full console text once done. Decomposes into arcl_type + "
-      "arcl_run + arcl_console_read (arcl_common_spec.md 7.7).",
+      "Common (arcl) L1 composite. Types `command` (as arcl_type), presses RETURN, then advances the machine "
+      "(polling, at most 6000 frames) until the same prompt comes back. Returns the console as `lines` and "
+      "frames_used (typing included). Decomposes into arcl_type + arcl_run + arcl_console_read.",
       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"maxLength\":180}},"
       "\"required\":[\"command\"],\"additionalProperties\":false}",
       MCP_LAYER_L1 },
     { "arcl_mount",
-      "Common (arcl) L1 Action. insert swaps a new disk image path in (via the core's own multi-disk swap "
-      "interface); eject removes the current one. Targets whichever drive the core defaults new images to "
-      "(FDD1/\"B:\") - there is no drive-selection argument yet. Does not advance the machine.",
+      "Common (arcl) L1 Action. insert puts the disk image at `path` (inside an --arcl-allow-root folder) into "
+      "the drive the core adds images to (FDD1); eject removes it. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"action\":{\"type\":\"string\",\"enum\":[\"insert\",\"eject\"]},\"path\":{\"type\":\"string\"}},"
       "\"required\":[\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L1 },
     { "arcl_host_dir",
-      "Common (arcl) L1 Observation. Lists a host directory's contents (name/is_dir/size). This core has no "
-      "WindrvXM-equivalent guest<->host share, so this only reads the host side at whatever permission the "
-      "arcl_windows_x68k.exe process has; there is no explicit root restriction yet. Does not advance the machine.",
+      "Common (arcl) L1 Observation. Lists a host folder (name/is_dir/size). Only folders inside an "
+      "--arcl-allow-root folder can be listed (a relative path is taken from the first one); without "
+      "--arcl-allow-root every path is path_denied. This core has no guest<->host shared drive. Does not advance "
+      "the machine.",
       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},"
       "\"required\":[\"path\"],\"additionalProperties\":false}",
       MCP_LAYER_L1 }
@@ -203,44 +234,45 @@ static const mcp_tool_definition_t g_l2_tools[] = {
     { "arcl_write_registers",
       "Common (arcl) L2 Action. Sets one or more named registers (same names as arcl_registers, e.g. \"pc\", "
       "\"d0\"); omitted fields are left unchanged. Writes to sp/isp/vbr/sfc/dfc/cacr/caar/pref_addr/pref_data "
-      "are silently discarded by the core on this backend, same as their reads (see arcl_registers). Value may "
-      "be an integer or a 0x-prefixed hex string. Returns the full register set after writing. Does not "
-      "advance the machine.",
+      "are silently discarded by the core on this backend, same as their reads (see arcl_registers). A value is "
+      "an integer or a hex string with a 0x/$ prefix or h suffix (a bare string is bad_argument). Returns the full "
+      "register set after writing. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"pc\":{},\"sr\":{},\"sp\":{},\"usp\":{},\"isp\":{},\"msp\":{},\"vbr\":{},\"sfc\":{},\"dfc\":{},"
-      "\"cacr\":{},\"caar\":{},\"pref_addr\":{},\"pref_data\":{},"
-      "\"d0\":{},\"d1\":{},\"d2\":{},\"d3\":{},\"d4\":{},\"d5\":{},\"d6\":{},\"d7\":{},"
-      "\"a0\":{},\"a1\":{},\"a2\":{},\"a3\":{},\"a4\":{},\"a5\":{},\"a6\":{},\"a7\":{}},"
+      "\"pc\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"sr\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"sp\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"usp\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"isp\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"msp\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"vbr\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"sfc\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"dfc\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},"
+      "\"cacr\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"caar\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"pref_addr\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"pref_data\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},"
+      "\"d0\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d1\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d2\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d3\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d4\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d5\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d6\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"d7\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},"
+      "\"a0\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a1\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a2\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a3\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a4\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a5\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a6\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"a7\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"}},"
       "\"additionalProperties\":false}",
       MCP_LAYER_L2 },
     { "arcl_read_mem",
       "Common (arcl) L2 Observation. Reads `length` (default 16, max 65536) bytes starting at `address` "
-      "(integer or hex string) via cpu_readmem24, same path a real CPU access takes - reading a watched address "
-      "here trips any read/access watchpoint on it. Returns as a lowercase hex string. Does not advance the machine.",
+      "(integer, or hex string with a 0x/$ prefix or h suffix; a bare string is bad_argument) via cpu_readmem24, "
+      "same path a real CPU access takes. Returns `data` as a lower-case hex string. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"address\":{},\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65536}},"
+      "\"address\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65536}},"
       "\"required\":[\"address\"],\"additionalProperties\":false}",
       MCP_LAYER_L2 },
     { "arcl_write_mem",
       "Common (arcl) L2 Action. Writes `data` (a hex string, e.g. \"deadbeef\", max 8192 bytes) starting at "
-      "`address` (integer or hex string) via cpu_writemem24. Does not advance the machine.",
+      "`address` (integer, or hex string with a 0x/$ prefix or h suffix) via cpu_writemem24. Does not advance "
+      "the machine.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"address\":{},\"data\":{\"type\":\"string\"}},"
-      "\"required\":[\"address\",\"data\"],\"additionalProperties\":false}",
+      "\"address\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"data\":{\"type\":\"string\"},"
+      "\"data_hex\":{\"type\":\"string\",\"description\":\"deprecated alias of data\"}},"
+      "\"required\":[\"address\"],\"additionalProperties\":false}",
       MCP_LAYER_L2 },
     { "arcl_breakpoint",
-      "Common (arcl) L2 Action. add/remove/clear/list breakpoints and memory watchpoints (up to 8 at once); "
-      "remove takes the numeric bp_id an earlier add/list response returned (not \"id\" - this server's request "
-      "parser would otherwise read the JSON-RPC envelope's own id field instead). "
-      "type is exec/read/write/access; length (default 1) is the watched byte range for read/write/access. "
-      "exec breakpoints are polled opportunistically on other bus accesses, not on instruction fetch itself "
-      "(x68k_mcp.md 6.3), so they, like all breakpoints here, stop at frame granularity. Pair with arcl_run's "
-      "until_break to actually stop on a hit. Does not itself advance the machine.",
+      "Common (arcl) L2 Action. add/remove/clear/list breakpoints and memory watchpoints (up to 8). add returns "
+      "`id`; remove takes `id`; list returns `breakpoints`. type is exec/read/write/access; length (default 1) is "
+      "the watched byte range. exec breakpoints are noticed at the next bus access, not on instruction fetch "
+      "(x68k_mcp.md 6.3). A hit stops arcl_run only with until_break:true, and every stop is frame-granular. "
+      "Does not itself advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"action\":{\"type\":\"string\",\"enum\":[\"add\",\"remove\",\"clear\",\"list\"]},"
       "\"type\":{\"type\":\"string\",\"enum\":[\"exec\",\"read\",\"write\",\"access\"]},"
-      "\"address\":{},\"length\":{\"type\":\"integer\",\"minimum\":1},"
-      "\"bp_id\":{\"type\":\"integer\",\"description\":\"id from arcl_breakpoint's add/list response; required for remove\"}},"
+      "\"address\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"length\":{\"type\":\"integer\",\"minimum\":1},"
+      "\"id\":{\"type\":\"integer\",\"description\":\"id from add/list; required for remove\"},"
+      "\"bp_id\":{\"type\":\"integer\",\"description\":\"deprecated alias of id\"}},"
       "\"required\":[\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L2 },
     { "arcl_stack",
@@ -255,16 +287,10 @@ static const mcp_tool_definition_t g_l2_tools[] = {
       "backend): MOVE/MOVEA, MOVEQ, LEA/PEA, Bcc/BRA/BSR/DBcc, JMP/JSR/RTS/RTE/RTR/NOP/TRAP*, "
       "CLR/TST/NOT/NEG/NEGX/TAS, ADDQ/SUBQ, EXT/SWAP/LINK/UNLK/EXG, MOVEM, and register-direct-destination "
       "ADD/SUB/AND/OR/EOR/CMP/shift-rotate are decoded; anything else renders as \".dw $xxxx\" (see "
-      "x68k_mcp.md 6.3). Does not advance the machine.",
+      "x68k_mcp.md 6.3). `address` as for arcl_read_mem. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"address\":{},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}},"
+      "\"address\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":256}},"
       "\"required\":[\"address\"],\"additionalProperties\":false}",
-      MCP_LAYER_L2 },
-    { "arcl_step",
-      "Common (arcl) L2 Action. Always returns an error: the C68K backend this project uses cannot stop "
-      "mid-instruction (x68k_mcp.md 6.3). Use arcl_run with frames=1, or an exec arcl_breakpoint plus "
-      "arcl_run's until_break, instead.",
-      "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L2 }
 };
 
@@ -308,11 +334,11 @@ static const mcp_tool_definition_t g_l3_tools[] = {
       "arcl_read_mem for that. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"region\":{\"type\":\"string\",\"enum\":[\"gvram\",\"tvram\"]},"
-      "\"address\":{},\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65536}},"
+      "\"address\":{\"type\":[\"integer\",\"string\"],\"description\":\"integer, or hex string with 0x/$ prefix or h suffix\"},\"length\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":65536}},"
       "\"required\":[\"region\"],\"additionalProperties\":false}",
       MCP_LAYER_L3 },
     { "x68k_opm",
-      "X68000-specific L3 Observation. Decodes the YM2151 OPM's registers via a write shadow (the chip itself "
+      "Machine-specific (x68k) L3 Observation. Decodes the YM2151 OPM's registers via a write shadow (the chip itself "
       "has no readback API - x68k_mcp.md 6.4): LFO (freq/pmd_amd/waveform/ct1/ct2), noise, timers A/B, CSM, "
       "and per-channel (key_on_mask/rl/fb/connect/kc_octave/kc_note/kf/pms/ams) with 4 operators each "
       "(dt1/mul/tl/ks/ar/ams_en/d1r/dt2/d2r/d1l/rr). CAVEAT: this shadow is project state, not part of the "
@@ -323,7 +349,7 @@ static const mcp_tool_definition_t g_l3_tools[] = {
 #ifdef USE_NATIVE_3D_IO
     ,
     { "x68k_n3d",
-      "X68000-specific L3 Observation. The native 3D extension (N3D, MMIO 0xeb5000): last_frame gives "
+      "Machine-specific (x68k) L3 Observation. The native 3D extension (N3D, MMIO 0xeb5000): last_frame gives "
       "polys_drawn and pixels_drawn for the frame last flushed, after near-plane clipping and backface "
       "culling, and overdraw_x100 = pixels_drawn / viewport area x100. Also reports the viewport and "
       "z-buffer, projection (center, focal Q8.8, near Q16.16), light, fog, the 3x4 Q16.16 view matrix "
@@ -338,13 +364,13 @@ static const mcp_tool_definition_t g_l4_tools[] = {
     { "arcl_snapshot",
       "Common (arcl) L4 Control. Named, in-memory snapshots (up to 32) of the full core state via "
       "retro_serialize/retro_unserialize - separate from Control's numbered arcl_save_state/arcl_load_state "
-      "slots. create/restore/delete take `snapshot_name` (not \"name\" - this server's request parser would "
-      "otherwise read the JSON-RPC params.name field, i.e. the tool name itself, instead); list takes none. "
+      "slots. create/restore/delete take `name` (`snapshot_name` is the deprecated old name); list takes none. "
       "Every response reports total_bytes (arcl_common_spec.md 6.5: state size x depth is the real constraint). "
       "create/restore briefly pause the machine if it was running, for a consistent snapshot; both leave it paused.",
       "{\"type\":\"object\",\"properties\":{"
       "\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"restore\",\"delete\",\"list\"]},"
-      "\"snapshot_name\":{\"type\":\"string\",\"maxLength\":63}},"
+      "\"name\":{\"type\":\"string\",\"maxLength\":63},"
+      "\"snapshot_name\":{\"type\":\"string\",\"maxLength\":63,\"description\":\"deprecated alias of name\"}},"
       "\"required\":[\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L4 },
     { "arcl_rewind",
@@ -377,12 +403,12 @@ typedef struct {
     arcl_l2_t *l2;
     arcl_l3_t *l3;
     arcl_l4_t *l4;
-    /* Same value as mcp_server_config_t.enabled_layers (--mcp-layers) -
-     * duplicated here because dispatch_tool_call() only receives `userdata`
-     * (this struct), not the server config. Needed so tool *execution*, not
-     * just tools/list, actually respects the flag - see the enforcement
-     * check below. */
+    /* Same value as mcp_server_config_t.enabled_layers (--mcp-layers). The
+     * server already refuses tools of disabled layers (-32602); this copy
+     * lets arcl_input_macro's steps, which do not pass through the server,
+     * be held to the same rule (layer_disabled). */
     unsigned enabled_layers;
+    const mcp_server_config_t *server;
 } tool_context_t;
 
 static const mcp_tool_definition_t *find_tool(const char *name, const mcp_tool_definition_t *tools, size_t count)
@@ -394,23 +420,13 @@ static const mcp_tool_definition_t *find_tool(const char *name, const mcp_tool_d
     return NULL;
 }
 
-/* mcp_server.c's send_tools_list() already hides tools whose layer isn't in
- * enabled_layers, but that's advisory only - it filters what's *advertised*
- * via tools/list, not what tools/call will actually run. Before this check
- * existed, a client that already knew a tool's name (e.g. from
- * x68k_mcp.md, or a previous session with `all` enabled) could call
- * arcl_write_mem/arcl_breakpoint/etc. even when launched with the
- * conservative default `--mcp-layers l0,l1`, making the flag purely
- * cosmetic for anything but discovery. Control tools have layer_mask == 0
- * (always allowed, per the "Control tools use layer_mask == 0" convention
- * in send_tools_list()), so they pass through unconditionally here too. */
 static int layer_enabled(const tool_context_t *ctx, const mcp_tool_definition_t *tool,
                           char *error_message, size_t error_size)
 {
     if (tool->layer_mask && !(tool->layer_mask & ctx->enabled_layers))
     {
-        mcp_json_set_error(error_message, error_size,
-            "this tool's layer was not enabled via --mcp-layers for this session (see tools/list for what's available)");
+        mcp_json_set_error_code(error_message, error_size, "layer_disabled",
+            "this tool's layer was not enabled via --mcp-layers for this session (see tools/list)");
         return 0;
     }
     return 1;
@@ -440,12 +456,64 @@ static int dispatch_tool_call(const char *name, const char *request_json, void *
     if ((tool = find_tool(name, g_l4_tools, sizeof(g_l4_tools) / sizeof(g_l4_tools[0]))) != NULL)
         return layer_enabled(ctx, tool, error_message, error_size) &&
                arcl_l4_call(name, request_json, ctx->l4, result_json, result_size, error_message, error_size);
-    if (error_size)
-    {
-        strncpy(error_message, "Unknown tool", error_size - 1);
-        error_message[error_size - 1] = '\0';
-    }
+    mcp_json_set_error_code(error_message, error_size, "not_found", "unknown tool");
     return 0;
+}
+
+/* mcp_status_fn: the 12.2 common fields for replies a handler did not fill. */
+static void server_status_fields(void *userdata, char *machine, size_t machine_size,
+                                 unsigned long long *frame, int *running)
+{
+    tool_context_t *ctx = (tool_context_t *)userdata;
+    arcl_control_status_fields(ctx->control, machine, machine_size, frame, running);
+}
+
+/* The tools an arcl_input_macro step may name (12.7). */
+static const char *const MACRO_TOOLS[] = {
+    "arcl_key", "arcl_type", "arcl_mouse", "arcl_joypad", "arcl_clear_input", "arcl_run",
+    "arcl_screenshot", "arcl_console_read", "arcl_input_state", "arcl_status"
+};
+
+/* arcl_l0_step_check_fn: is `tool` usable as a macro step with these
+ * arguments? Same checks tools/call makes (layer, argument types). */
+static int macro_step_check(void *userdata, const char *tool, const char *args_json,
+                            char *error_message, size_t error_size)
+{
+    tool_context_t *ctx = (tool_context_t *)userdata;
+    const mcp_tool_definition_t *def = NULL;
+    size_t i;
+    int allowed = 0;
+
+    for (i = 0; i < sizeof(MACRO_TOOLS) / sizeof(MACRO_TOOLS[0]); i++)
+        if (strcmp(MACRO_TOOLS[i], tool) == 0)
+            allowed = 1;
+    for (i = 0; i < ctx->server->tool_count && !def; i++)
+        if (strcmp(ctx->server->tools[i].name, tool) == 0)
+            def = &ctx->server->tools[i];
+    if (!def)
+    {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "unknown tool '%s'", tool);
+        mcp_json_set_error_code(error_message, error_size, "not_found", msg);
+        return 0;
+    }
+    if (!allowed)
+    {
+        char msg[300];
+        snprintf(msg, sizeof(msg), "'%s' cannot be a macro step", tool);
+        mcp_json_set_error_code(error_message, error_size, "unsupported", msg);
+        return 0;
+    }
+    if (!layer_enabled(ctx, def, error_message, error_size))
+        return 0;
+    if (!mcp_server_validate_arguments(def, args_json, error_message, error_size))
+    {
+        char msg[1024];
+        snprintf(msg, sizeof(msg), "%s", error_message);
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", msg);
+        return 0;
+    }
+    return 1;
 }
 
 static void to_absolute(const char *in, char *out, size_t out_size)
@@ -496,6 +564,17 @@ static int parse_args(int argc, char **argv, px68k_args_t *args)
             args->ext_mem = 2;
         else if (strcmp(argv[i], "--no-ext-mem") == 0)
             args->ext_mem = 0;
+        else if (strcmp(argv[i], "--arcl-state-dir") == 0 && i + 1 < argc)
+            args->state_dir = argv[++i];
+        else if (strcmp(argv[i], "--arcl-allow-root") == 0 && i + 1 < argc)
+        {
+            if (args->allow_root_count >= (int)(sizeof(args->allow_roots) / sizeof(args->allow_roots[0])))
+            {
+                fprintf(stderr, "too many --arcl-allow-root folders (max 16)\n");
+                return 0;
+            }
+            args->allow_roots[args->allow_root_count++] = argv[++i];
+        }
         else if (argv[i][0] != '-')
             args->content_path = argv[i];
         else
@@ -822,6 +901,7 @@ static int run_mcp_mode(const px68k_args_t *args)
     ctx.l3 = l3;
     ctx.l4 = l4;
     ctx.enabled_layers = args->mcp_layers;
+    ctx.server = &server;
 
     memset(&gui, 0, sizeof(gui));
     gui.control = control;
@@ -832,11 +912,35 @@ static int run_mcp_mode(const px68k_args_t *args)
             fprintf(stderr, "warning: failed to start GUI thread; continuing MCP-only (no window)\n");
     }
 
+    memset(&server, 0, sizeof(server));
     server.enabled_layers = args->mcp_layers;
     server.tools = all_tools;
     server.tool_count = n;
     server.call_tool = dispatch_tool_call;
+    server.status = server_status_fields;
     server.userdata = &ctx;
+    server.server_name = ARCL_SERVER_NAME;
+    server.server_version = ARCL_SERVER_VERSION;
+    server.instructions =
+        "ARCL MCP server for machine \"x68k\" (SHARP X68000 on px68k-libretro), ARCL common spec 0.6. "
+        "The machine starts paused and only moves when a tool advances it (arcl_run, taps, arcl_type, "
+        "arcl_audio_record ...), so the same calls give the same frames. Observe with arcl_screenshot "
+        "(MCP image) and arcl_console_read (text lines); act with arcl_key/arcl_type/arcl_mouse/arcl_joypad or "
+        "arcl_input_macro; save with arcl_save_state (named slots). Layers in this session follow "
+        "--mcp-layers; tools/list shows what is offered. Machine-specific tools start with x68k_.";
+    {
+        arcl_control_info_t info;
+        memset(&info, 0, sizeof(info));
+        info.layers = args->mcp_layers;
+        info.server_name = ARCL_SERVER_NAME;
+        info.server_version = ARCL_SERVER_VERSION;
+        info.cpu = args->cpu_type ? args->cpu_type : "68000";
+        info.clock_mhz = args->clock_mhz;
+        info.ram_mb = args->ram_mb;
+        info.ext_mem = args->ext_mem;
+        arcl_control_set_info(control, &info);
+    }
+    arcl_l0_set_step_handlers(l0, macro_step_check, dispatch_tool_call, &ctx);
     result = mcp_server_run(stdin, stdout, &server);
 
     if (gui.thread)
@@ -863,14 +967,42 @@ int main(int argc, char **argv)
     if (!parse_args(argc, argv, &args))
     {
         fprintf(stderr,
-            "usage: %s [--mcp] [--no-window] [--mcp-layers l0,l1,...|all] [--system-dir DIR] [--cpu 68000|68030|68040] [--ext-mem] [--clock MHZ] [--ram MB] [--dump-frame PATH.png] [--dump-after-frames N] CONTENT\n"
+            "usage: %s [--mcp] [--no-window] [--mcp-layers l0,l1,...|all] [--arcl-state-dir DIR] [--arcl-allow-root DIR]... [--system-dir DIR] [--cpu 68000|68030|68040] [--ext-mem] [--clock MHZ] [--ram MB] [--dump-frame PATH.png] [--dump-after-frames N] CONTENT\n"
             "  --no-window   Run without opening an SDL2 GUI window (headless mode)\n"
+            "  --mcp-layers  MCP layers to offer (control is always on; default l0,l1)\n"
+            "  --arcl-state-dir DIR   Folder for arcl_save_state slots (<slot>.x68s); default arcl-state beside the exe\n"
+            "  --arcl-allow-root DIR  Folder MCP tools may read/write host files in (repeatable; none = no host file access)\n"
             "  --cpu TYPE    CPU / machine type: 68000 (default), 68030, or 68040\n"
             "  --ext-mem     Enable X68030 expansion RAM (TS-6BE16 16MB)\n"
             "  --clock MHZ   CPU clock speed: one of 10, 16, 25, 33, 66, 100 (default: 10)\n"
             "  --ram MB      Main RAM size in MB, 1-12 (default: 2)\n",
             argv[0]);
         return 1;
+    }
+
+    /* Host file access for the MCP tools (arcl_paths.h). */
+    if (args.state_dir)
+        arcl_paths_set_state_dir(args.state_dir);
+    else
+    {
+        char exe[1024];
+        DWORD n = GetModuleFileNameA(NULL, exe, (DWORD)sizeof(exe));
+        if (n > 0 && n < sizeof(exe))
+        {
+            char *cut = exe + n;
+            while (cut > exe && cut[-1] != '\\' && cut[-1] != '/')
+                cut--;
+            snprintf(cut, sizeof(exe) - (size_t)(cut - exe), "arcl-state");
+            arcl_paths_set_state_dir(exe);
+        }
+    }
+    for (int i = 0; i < args.allow_root_count; i++)
+    {
+        if (!arcl_paths_add_allow_root(args.allow_roots[i]))
+        {
+            fprintf(stderr, "--arcl-allow-root %s: no such folder\n", args.allow_roots[i]);
+            return 1;
+        }
     }
 
     to_absolute(args.system_dir, system_dir_abs, sizeof(system_dir_abs));
