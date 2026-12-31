@@ -2,7 +2,7 @@
 
 [English version](arcl_common_spec.en.md)
 
-**バージョン**: v0.5  
+**バージョン**: v0.6  
 **目的**: 任意のレトロ機エミュレータへ、AI 向け MCP 実験基盤（ARCL）を載せるための単体仕様。本ドキュメントだけで設計・実装できること。
 
 対象例: MSX / PC-98 / FM TOWNS / ファミコン / メガドライブ / X68000 など
@@ -14,6 +14,7 @@
 | v0.3 | 共通 API を `arcl_*`、機種固有を `{machine}_*` に分離 |
 | v0.4 | 単体仕様として整理。移行・他文書参照を削除。章立てを修正 |
 | v0.5 | 観測の分解能・ターン効率・音声観測を仕様化。`arcl_screenshot` に切り出し／拡大、`arcl_input_macro` / `arcl_input_state` / `arcl_audio_record` を追加。`arcl_breakpoint` にメモリ watchpoint を追加。時間を進める Observation と `frames_used` を実行モデルに明記 |
+| v0.6 | 統合型（12 章）を追加。応答の包みとエラー、全応答の共通欄、番地の書き方、tap の長さ、キー名、マクロのステップ形、保存枠、ブレーク報告、`arcl_status` の欄、機械間通信 `arcl_link` の契約を固定 |
 
 ---
 
@@ -671,6 +672,141 @@ Action + Control + Observation をまたぐ tool は、**分解しても同じ�
 - 人間相当の評価環境（L0）と、AI 向け最適化能力（L1〜L4）を同一アーキテクチャで提供する。
 - リアルタイム追従を AI に要求しない。中断と再開で Think 時間を確保する。
 - **提供するのは MCP tool の集合ではなく、観測・推論・実験を回す実験基盤である。**
+
+---
+
+---
+
+## 12. 統合型（v0.6）
+
+v0.5 までは「動詞と主要引数」だけを共通にしていた。複数機種を一つのハブ（例: XNR hub）から同じ手順で扱うと、エラーの返し方・番地の書き方・保存枠の型・マクロの書き方・キー名の違いがそのまま手順の分岐になる。本章はそこを固定する。**本章と前章までが食い違うときは本章が優先する。**
+
+本章の要件を満たす実装は `arcl_status.arcl_spec` に `"0.6"` を返す。
+
+### 12.1 応答の包み
+
+| 項目 | 規定 |
+|------|------|
+| 成功 | MCP `tools/call` の結果。`content` に画像ブロック（あれば）と、ペイロードを JSON 文字列にしたテキストブロック 1 つ。`structuredContent` に同じペイロード |
+| tool の失敗 | `isError: true`。ペイロードは `{"error": {"code": "...", "message": "..."}, ...共通欄}` |
+| プロトコルの誤り | JSON-RPC エラー。-32700（JSON が読めない）、-32600（要求の形が違う）、-32601（メソッドが無い）、**-32602（tool が無い・公開していない、引数の型が違う）** |
+| 読めない行 | -32700 を返し（id が読めなければ `id: null`）、次の行から通常どおり処理する。読めない行で止まってはならない |
+| 通知 | `notifications/*` には何も返さない。`ping` には `{}` を返す |
+
+`error.code` は次の小文字名を使う。足りなければ足してよい（既存の名前と同じ意味のものは足さない）。
+
+| code | 意味 |
+|------|------|
+| `bad_argument` | 引数の値・形が違う（範囲外、書式違い、接頭辞の無い番地文字列など） |
+| `unknown_key` | キー名・ボタン名が無い |
+| `layer_disabled` | 必要なレイヤが起動時に無効（例: L1 無しで `text_match`） |
+| `limit_exceeded` | 上限超過（フレーム数、ステップ数、画素数、録音長） |
+| `unsupported` | この実装・このコアではできない（例: 命令単位で止められないコアの `arcl_step`） |
+| `not_found` | 名前付きの保存・スナップショット・ブレークポイントが無い |
+| `path_denied` | 許可ルートの外 |
+| `busy` | 別の要求を処理中で受けられない |
+| `internal` | その他の内部エラー |
+
+### 12.2 共通欄（4.4 の具体化）
+
+エラー応答を含むすべての tool 応答（`arcl_*` と `{machine}_*`）に次を入れる。
+
+| 欄 | 型 | 内容 |
+|----|----|------|
+| `machine` | string | `"x68k"` `"towns"` `"msx"` `"pc98"` … |
+| `frame` | int | 4.4 と同じ |
+| `state` | string | `"paused"` または `"running"` |
+| `running` | bool | `state == "running"` |
+
+### 12.3 時間を進める tool
+
+- 入力 `frames`（int, ≥1）。出力 `frames_used`（int）と `stop_reason`。
+- `stop_reason` の値: `"frames"` `"text_match"` `"breakpoint"` `"step"` `"stopped"`（電源断・ウィンドウを閉じた等、要求以外の理由）。
+- `until_break` は**指定したときだけ**効く（既定 false）。false のとき、ブレークポイント・watchpoint の命中で止めてはならない（命中を記録するのはよい）。
+- `text_match` は**呼び出し後に現れた**文字列を対象にする。呼ぶ前から画面にある文字列には当たらない。
+
+### 12.4 数と番地
+
+| 方向 | 規定 |
+|------|------|
+| 入力 | JSON の整数、または 16 進文字列。16 進文字列は `0x` / `0X` / `$` 接頭辞か、`h` / `H` 接尾辞を必ず持つ。**接頭辞・接尾辞の無い文字列は `bad_argument`**（10 進とも 16 進とも読まない）。`#` は MSX 由来の別記法として受けてよい |
+| 出力 | `"0x"` + 小文字 16 進の文字列（例 `"0x00ff0100"`）。そのまま入力に戻せる |
+| バイト列 | 欄名は読み書きとも `data`。小文字 16 進文字列（空白なし） |
+
+### 12.5 入力
+
+| tool | 引数 | 規定 |
+|------|------|------|
+| `arcl_key` | `key`, `action`（`press`/`release`/`tap`）, `frames`（tap の長さ、既定 1） | `tap` は押して**ちょうど `frames` フレーム**進め、離して返る。`frames_used == frames`。離す処理のために余分なフレームを進めない |
+| `arcl_joypad` | `port`（0 始まり、既定 0）, `button`, `action`, `frames` | ボタンごとの真偽値の並びは使わない。`button` は 12.6 の名前 |
+| `arcl_mouse` | `action`（`move`/`press`/`release`/`tap`）, `dx`, `dy`, `button`（`left`/`right`）, `frames` | `move` は時間を進めない。`tap` は `frames` 進める |
+| `arcl_type` | `text`, `frames`（1 文字の押下長、任意） | 応答に `typed`（入れた文字数）と `dropped`（落とした文字数）。時間を進めたら `frames_used` |
+| `arcl_input_state` | — | `keys`（12.6 の正規名の配列）、`joypad`（ポートごとの押下ボタン名）、`mouse` |
+| `arcl_clear_input` | — | すべて離す |
+
+### 12.6 キー名とボタン名
+
+- 名前は**大文字小文字を区別しない**。応答では下の正規名（小文字）で返す。
+- 共通の正規名: `a`〜`z`、`0`〜`9`、`return`（別名 `enter`）、`space`、`escape`（別名 `esc`）、`backspace`（別名 `bs`）、`tab`、`shift`、`ctrl`、`up` `down` `left` `right`、`home`、`insert`（別名 `ins`）、`delete`（別名 `del`）、`f1`〜`f10`、記号は `minus` `equal` `comma` `period` `slash` `semicolon` `colon` `at` `leftbracket` `rightbracket` `backslash` `caret` `underscore`。
+- 機種にしか無いキーはその機種の名前を小文字で（例: x68k `kana` `xf1`〜`xf5` `undo` `help` `rollup` `rolldown`、msx `graph` `code` `stop` `select`、towns `kana` `kanji` `pf11`〜`pf20`、pc98 `stop` `copy` `nfer` `xfer`）。一覧は各実装の README に載せる。
+- ジョイパッドの正規ボタン名: `up` `down` `left` `right` `a` `b`。機種の追加は小文字（`x` `y` `l` `r` `start` `select` `run` `pause` `zoom` `c` など）。
+
+### 12.7 入力マクロ（`arcl_input_macro`）
+
+- ステップの正規形は `{"tool": "arcl_key", "args": {...}}`。`args` は単体 tool と同じ引数。`tool` に書けるのは単体 tool の名前（少なくとも `arcl_key` `arcl_type` `arcl_mouse` `arcl_joypad` `arcl_clear_input` `arcl_run` `arcl_screenshot` `arcl_console_read`）。
+- 移行期間は旧形式（`op` 略記、`args` を平らに並べる形）を受けてよいが、説明文には正規形だけを書く。
+- 応答: `steps_completed`（実行し終えたステップ数）、`frames_used`（全体）、`results`（各ステップの応答の配列）。失敗時は加えて `failed_step`（0 始まりの添字）と `error`。
+- 全ステップを先に検査して何も実行せずに失敗を返してもよい。その場合 `steps_completed: 0` と `failed_step` を返す。
+
+### 12.8 観測
+
+| tool | 規定 |
+|------|------|
+| `arcl_screenshot` | 画像は MCP の画像ブロック（`type: "image"`, `mimeType: "image/png"`）。ペイロードに `source_width` `source_height` `x` `y` `w` `h` `scale` `width` `height`、保存したら `path`。`inline` 既定 true（false のとき画像ブロックを付けない）。ステートのロード直後でも撮れること |
+| `arcl_console_read` | `lines`（UTF-8 の文字列配列）を必ず返す。`text`（`lines` を改行で結んだもの）と `cursor` `{row, col}` は任意 |
+| `arcl_audio_record` | `frames` 分進めて録る（6.1）。応答に `frames_used` `peak` `rms` `silent` `first_sound_sample`（無音なら null）`rate` `samples`、保存したら `path`。start/stop 式の操作を別に持ってもよいが、`frames` 式を必ず持つ |
+
+### 12.9 保存
+
+- `arcl_save_state` / `arcl_load_state` は `slot`（名前、`[A-Za-z0-9_-]{1,64}`）を受ける。サーバの state フォルダにファイルとして保存し、プロセス終了後も残る。
+- 加えて `path`（ホスト上のファイル、許可ルート内）を受けてよい（`slot` と `path` はどちらか一方）。
+- 応答に `slot`（指定時）と `path`（保存したファイル）。同じ名前への保存は上書き。
+- 名前が違えば別の状態でなければならない。受けられない名前は `bad_argument`（黙って別の枠に入れない）。
+
+### 12.10 デバッグ
+
+- `arcl_breakpoint`: `action`（`add`/`remove`/`clear`/`list`）、`type`（`exec`/`read`/`write`/`access`）、`address`、`length`。`add` は `id`（int）を返し、`remove` は `id` で受ける。`list` は `breakpoints` 配列。
+- `stop_reason: "breakpoint"` の応答の `break`: `id` `type` `pc`（命中した命令の PC）`address` `size` `value` `is_write` と、何が起きたかの一文 `description`（例: `"write of 0x5a (1 byte) to 0x00c000 by the instruction at 0x004032"`）。
+- `arcl_step` は命令単位で止められないコアでは一覧に出さない（出す場合は `unsupported` を返す旨を説明文に書く）。
+
+### 12.11 `arcl_status` と initialize
+
+`arcl_status` は 12.2 に加えて次を返す。
+
+| 欄 | 内容 |
+|----|------|
+| `arcl_spec` | 満たしている仕様の版（`"0.6"`） |
+| `server` | `{ "name": ..., "version": ... }` |
+| `layers` | 有効なレイヤ（小文字、`"control"` `"l0"` …） |
+| `fps` | 1 秒あたりのフレーム数（実機の値。ハブが時間を換算する） |
+| `screen` | `{ "width": ..., "height": ... }`（現在の元フレーム） |
+| `features` | 任意機能の一覧（例: `"exact_break"` `"named_states"` `"audio"` `"link"`） |
+
+`initialize` は相手の `protocolVersion` に対応していればその値、していなければ実装の対応する最新版を返す。`instructions` に OTA の要約と `machine` を入れる。
+
+### 12.12 機械間の通信（`arcl_link`）
+
+ハブが複数の機械を相互につなぐための共通口。v0.6 では**契約だけ**を定め、実装は任意（実装したら `features` に `"link"`）。
+
+- 仮想の通信口（RS-232C、MIDI、機種のネットワーク機能など）のバイト列を出し入れする。
+- 引数: `action`（`list`/`send`/`recv`/`status`）、`port`（例 `"serial0"` `"midi0"`）、`data`（`send` のとき、16 進文字列）、`max_bytes`（`recv` のとき）。
+- `list` は口の一覧（`name` `kind` `open`）。`send` は口の受信側に入れる（ゲストが読むのは次に時間が進んだとき）。`recv` はゲストが送ったものを取り出す（時間を進めない）。
+- ハブは片方で `recv` したものをもう片方に `send` し、両方の `arcl_run` を交互に進めることで機械同士をつなぐ。共有フォルダ経由の受け渡しは今回は定めない。
+
+### 12.13 起動
+
+- stdio を必須とする。起動のコマンド行は機種ごとに違ってよい（ハブ側が機種ごとの起動行を持つ）。
+- `--mcp-layers`（または同等の指定）で `control` は常に有効。
 
 ---
 

@@ -2,7 +2,7 @@
 
 [日本語版](arcl_common_spec.md)
 
-**Version:** v0.5  
+**Version:** v0.6  
 **Purpose:** A standalone specification for adding an AI-oriented MCP experimentation platform, ARCL, to any retro-machine emulator. It is intended to be sufficient for design and implementation without another document.
 
 Examples include MSX, PC-98, FM TOWNS, NES, Mega Drive, and X68000.
@@ -14,6 +14,7 @@ Examples include MSX, PC-98, FM TOWNS, NES, Mega Drive, and X68000.
 | v0.3 | Split common `arcl_*` APIs from machine-specific `{machine}_*` APIs |
 | v0.4 | Reorganized as a standalone specification |
 | v0.5 | Specified observation resolution, turn efficiency, and audio observation; added cropping/scaling, input macro/state, audio recording, memory watchpoints, and `frames_used` semantics |
+| v0.6 | Added the unified profile (chapter 12): reply envelope and errors, common fields on every reply, address strings, tap length, key names, macro step form, save slots, break reports, `arcl_status` fields, and the contract of the machine-to-machine `arcl_link` |
 
 ---
 
@@ -437,6 +438,109 @@ For graphics and sound work, L0 observation resolution matters more than layer d
 - Provide both a human-equivalent evaluation environment (L0) and AI-optimized capabilities (L1–L4) in one architecture.
 - Do not require AI to keep pace with real time; allow pause and resume for thinking.
 - ARCL provides an experimentation platform for observation, reasoning, and experiments, not merely a collection of MCP tools.
+
+---
+
+## 12. Unified profile (v0.6)
+
+Up to v0.5 only the verbs and main arguments were common. When one hub (for example XNR hub) drives several machines with the same procedure, differences in error replies, address strings, save-slot types, macro steps and key names become branches in that procedure. This chapter fixes them. **Where this chapter and the earlier ones disagree, this chapter wins.**
+
+An implementation that meets this chapter returns `"0.6"` in `arcl_status.arcl_spec`.
+
+### 12.1 Reply envelope
+
+| Item | Rule |
+|------|------|
+| Success | MCP `tools/call` result. `content` holds image blocks (if any) and one text block with the payload as a JSON string. `structuredContent` holds the same payload |
+| Tool failure | `isError: true`. Payload `{"error": {"code": "...", "message": "..."}, ...common fields}` |
+| Protocol error | JSON-RPC error: -32700 (unreadable JSON), -32600 (bad request shape), -32601 (no such method), **-32602 (no such tool / tool not exposed, argument of the wrong type)** |
+| Unreadable line | Reply -32700 (`id: null` when the id cannot be read) and carry on with the next line. Never stall on a bad line |
+| Notifications | No reply to `notifications/*`. `ping` returns `{}` |
+
+`error.code` uses these lower-case names (add more if needed, never a synonym of an existing one): `bad_argument`, `unknown_key`, `layer_disabled`, `limit_exceeded`, `unsupported`, `not_found`, `path_denied`, `busy`, `internal`.
+
+### 12.2 Common fields (4.4 made concrete)
+
+Every tool reply, error replies included, `arcl_*` and `{machine}_*` alike, carries `machine` (string), `frame` (int), `state` (`"paused"` or `"running"`) and `running` (bool, `state == "running"`).
+
+### 12.3 Tools that advance time
+
+- Input `frames` (int, ≥1). Output `frames_used` (int) and `stop_reason`.
+- `stop_reason`: `"frames"` `"text_match"` `"breakpoint"` `"step"` `"stopped"` (power off, window closed, anything not asked for).
+- `until_break` works **only when given** (default false). When false, a breakpoint or watchpoint hit must not stop the run (recording the hit is fine).
+- `text_match` looks only at text that appears **after** the call. Text already on screen does not match.
+
+### 12.4 Numbers and addresses
+
+- Input: a JSON integer, or a hex string that carries a `0x`/`0X`/`$` prefix or an `h`/`H` suffix. **A string with neither is `bad_argument`** (read neither as decimal nor as hex). `#` may be accepted as an MSX-style alias.
+- Output: `"0x"` + lower-case hex (e.g. `"0x00ff0100"`), usable as input as is.
+- Byte strings: the field is `data` for both reading and writing, lower-case hex without spaces.
+
+### 12.5 Input
+
+| Tool | Arguments | Rule |
+|------|-----------|------|
+| `arcl_key` | `key`, `action` (`press`/`release`/`tap`), `frames` (tap length, default 1) | `tap` holds and advances **exactly `frames` frames**, then releases. `frames_used == frames`; no extra frame for the release |
+| `arcl_joypad` | `port` (0-based, default 0), `button`, `action`, `frames` | No per-button boolean lists. `button` uses 12.6 names |
+| `arcl_mouse` | `action` (`move`/`press`/`release`/`tap`), `dx`, `dy`, `button` (`left`/`right`), `frames` | `move` does not advance time, `tap` advances `frames` |
+| `arcl_type` | `text`, `frames` (per character, optional) | Reply has `typed` and `dropped` character counts, and `frames_used` when time advanced |
+| `arcl_input_state` | — | `keys` (canonical names), `joypad` (held buttons per port), `mouse` |
+| `arcl_clear_input` | — | Release everything |
+
+### 12.6 Key and button names
+
+- **Case-insensitive.** Replies use the canonical lower-case names.
+- Common names: `a`–`z`, `0`–`9`, `return` (alias `enter`), `space`, `escape` (alias `esc`), `backspace` (alias `bs`), `tab`, `shift`, `ctrl`, `up` `down` `left` `right`, `home`, `insert` (alias `ins`), `delete` (alias `del`), `f1`–`f10`; symbols `minus` `equal` `comma` `period` `slash` `semicolon` `colon` `at` `leftbracket` `rightbracket` `backslash` `caret` `underscore`.
+- Machine-only keys use that machine's lower-case name (x68k `kana` `xf1`–`xf5` `undo` `help` `rollup` `rolldown`; msx `graph` `code` `stop` `select`; towns `kana` `kanji` `pf11`–`pf20`; pc98 `stop` `copy` `nfer` `xfer`). Each README lists them.
+- Joypad canonical buttons: `up` `down` `left` `right` `a` `b`, plus lower-case machine extras (`x` `y` `l` `r` `start` `select` `run` `pause` `zoom` `c` …).
+
+### 12.7 Input macro (`arcl_input_macro`)
+
+- Canonical step: `{"tool": "arcl_key", "args": {...}}`, with `args` exactly as the single tool takes them. Usable tools include at least `arcl_key` `arcl_type` `arcl_mouse` `arcl_joypad` `arcl_clear_input` `arcl_run` `arcl_screenshot` `arcl_console_read`.
+- Old forms (`op` shorthand, flat arguments) may still be accepted during the transition; descriptions show only the canonical form.
+- Reply: `steps_completed`, `frames_used` (total), `results` (each step's reply). On failure also `failed_step` (0-based) and `error`.
+- Validating every step before running any is allowed; then reply `steps_completed: 0` and `failed_step`.
+
+### 12.8 Observation
+
+- `arcl_screenshot`: the picture is an MCP image block (`type: "image"`, `mimeType: "image/png"`). Payload has `source_width` `source_height` `x` `y` `w` `h` `scale` `width` `height`, and `path` when saved. `inline` defaults to true (false: no image block). Must work right after a state load.
+- `arcl_console_read`: always `lines` (array of UTF-8 strings). `text` (lines joined by newlines) and `cursor` `{row, col}` are optional.
+- `arcl_audio_record`: advance `frames` while recording (6.1). Reply `frames_used` `peak` `rms` `silent` `first_sound_sample` (null when silent) `rate` `samples`, and `path` when saved. A start/stop style may exist in addition, but the `frames` style is required.
+
+### 12.9 Save states
+
+- `arcl_save_state` / `arcl_load_state` take `slot` (a name, `[A-Za-z0-9_-]{1,64}`), stored as a file in the server's state folder that survives the process.
+- They may also take `path` (a host file inside the allow roots); give either `slot` or `path`.
+- Reply has `slot` (when given) and `path` (the file). Saving to an existing name overwrites.
+- Different names are different states. A name that cannot be used is `bad_argument` (never silently mapped to another slot).
+
+### 12.10 Debug
+
+- `arcl_breakpoint`: `action` (`add`/`remove`/`clear`/`list`), `type` (`exec`/`read`/`write`/`access`), `address`, `length`. `add` returns `id` (int); `remove` takes `id`; `list` returns `breakpoints`.
+- On `stop_reason: "breakpoint"`, `break` holds `id` `type` `pc` (PC of the instruction that hit) `address` `size` `value` `is_write` and a one-sentence `description` (e.g. `"write of 0x5a (1 byte) to 0x00c000 by the instruction at 0x004032"`).
+- A core that cannot stop per instruction leaves `arcl_step` out of the list (or says in its description that it returns `unsupported`).
+
+### 12.11 `arcl_status` and initialize
+
+Besides 12.2, `arcl_status` returns `arcl_spec` (`"0.6"`), `server` `{name, version}`, `layers` (lower case, `"control"` `"l0"` …), `fps` (frames per second of the real machine, for the hub's time conversion), `screen` `{width, height}` (current source frame) and `features` (optional features, e.g. `"exact_break"` `"named_states"` `"audio"` `"link"`).
+
+`initialize` returns the client's `protocolVersion` when supported, otherwise the newest one the server supports. `instructions` holds the OTA summary and `machine`.
+
+### 12.12 Machine-to-machine link (`arcl_link`)
+
+A common port for a hub to connect machines with each other. v0.6 fixes **the contract only**; implementing it is optional (an implementation adds `"link"` to `features`).
+
+- Moves bytes in and out of a virtual communication port (RS-232C, MIDI, a machine's network device …).
+- Arguments: `action` (`list`/`send`/`recv`/`status`), `port` (e.g. `"serial0"` `"midi0"`), `data` (hex string for `send`), `max_bytes` (for `recv`).
+- `list` gives the ports (`name` `kind` `open`). `send` puts bytes on the port's receive side (the guest reads them once time advances). `recv` takes out what the guest sent (no time advance).
+- The hub links two machines by `recv` on one, `send` to the other, and advancing both with `arcl_run` in turn. Exchange through shared folders is not defined yet.
+
+### 12.13 Startup
+
+- stdio is required. The command line may differ per machine (the hub keeps a launch line per machine).
+- With `--mcp-layers` (or equivalent), `control` is always on.
+
+---
 
 ## Appendix: terms
 
