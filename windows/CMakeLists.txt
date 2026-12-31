@@ -126,6 +126,7 @@ set(FRONTEND_SOURCES
     arcl_l3.c
     arcl_l4.c
     arcl_opm.c
+    arcl_paths.c
     arcl_watchpoint.c
     base64.c
     cpu_dispatch.c

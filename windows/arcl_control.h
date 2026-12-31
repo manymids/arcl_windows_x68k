@@ -49,14 +49,36 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
  * is an L1 concept (it reads the decoded console), but arcl_run itself is
  * owned here so every frame-advancing tool shares one execution path. L1
  * registers its matcher via this setter instead of arcl_control depending
- * on the L1 module's header. Return 1 from `fn` once the console contains
- * `text_match`; write the matching line (for the response's `stop_reason`
- * detail) into matched_line. */
+ * on the L1 module's header. `fn` returns how many times `text_match`
+ * occurs on the decoded console (0 = not there) and writes the line of the
+ * last occurrence into matched_line. arcl_run stops only when the count
+ * rises above the lowest count seen since the call began, so text that is
+ * already on screen does not match (12.3). */
 typedef int (*arcl_console_match_fn)(void *userdata, const char *text_match,
                                       char *matched_line, size_t matched_line_size);
 void arcl_control_set_console_matcher(arcl_control_t *control, arcl_console_match_fn fn, void *userdata);
 
-/* Shared `,"machine":"x68k","frame":N,"state":"...")[,"frames_used":M]}`
+/* Server and machine settings arcl_status reports (12.11). Strings are not
+ * copied; they must outlive the control state. */
+typedef struct {
+    unsigned layers;            /* MCP_LAYER_* bits enabled by --mcp-layers */
+    const char *server_name;
+    const char *server_version;
+    const char *cpu;            /* "68000", "68030", "68040" */
+    int clock_mhz;              /* 0 = core default (10) */
+    int ram_mb;                 /* 0 = core default (2) */
+    int ext_mem;                /* 0 off, 1 TS-6BE16 16MB, 2 256MB */
+} arcl_control_info_t;
+void arcl_control_set_info(arcl_control_t *control, const arcl_control_info_t *info);
+unsigned arcl_control_layers(arcl_control_t *control);
+
+/* mcp_status_fn for mcp_server_config_t (12.2 common fields on replies the
+ * handlers did not fill, e.g. every error reply). userdata is the
+ * arcl_control_t. */
+void arcl_control_status_fields(void *userdata, char *machine, size_t machine_size,
+                                unsigned long long *frame, int *running);
+
+/* Shared `,"machine":"x68k","frame":N,"state":"...","running":b)[,"frames_used":M]}`
  * suffix used to close out nearly every tool response (was duplicated,
  * near-verbatim, as a static append_status() in each of arcl_l0..l4.c).
  * Appends at out+used; pass frames_used < 0 to omit that field. Goes

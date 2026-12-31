@@ -23,12 +23,7 @@ static volatile int g_watch_active_count;
 static int g_next_id;
 
 static int g_hit_pending;
-static int g_hit_type;
-static uint32_t g_hit_pc;
-static uint32_t g_hit_addr;
-static uint8_t g_hit_value;
-static int g_hit_is_write;
-static uint32_t g_hit_length;
+static arcl_watch_hit_t g_hit;
 
 void arcl_watchpoint_init(void)
 {
@@ -90,6 +85,7 @@ void arcl_watchpoint_clear(void)
     px68k_lock_enter(g_lock);
     memset(g_watches, 0, sizeof(g_watches));
     g_watch_active_count = 0;
+    g_hit_pending = 0;
     px68k_lock_leave(g_lock);
 }
 
@@ -110,16 +106,17 @@ int arcl_watchpoint_list(arcl_watch_info_t *out, int cap)
     return n;
 }
 
-static void record_hit_locked(int type, uint32_t pc, uint32_t addr, uint8_t value,
-                               int is_write, uint32_t length)
+static void record_hit_locked(int id, int type, uint32_t pc, uint32_t addr, uint8_t value,
+                               int is_write)
 {
     g_hit_pending = 1;
-    g_hit_type = type;
-    g_hit_pc = pc;
-    g_hit_addr = addr;
-    g_hit_value = value;
-    g_hit_is_write = is_write;
-    g_hit_length = length;
+    g_hit.id = id;
+    g_hit.type = type;
+    g_hit.pc = pc;
+    g_hit.address = addr;
+    g_hit.value = value;
+    g_hit.is_write = is_write;
+    g_hit.size = 1;
 }
 
 /* Shared by on_read/on_write. is_write is -1 for neither (not used here). */
@@ -148,7 +145,7 @@ static void check_common(uint32_t addr, uint8_t value, int is_write)
                     have_pc = 1;
                 }
                 if (pc >= w->address && pc < w->address + w->length) {
-                    record_hit_locked(ARCL_WATCH_EXEC, pc, pc, 0, 0, w->length);
+                    record_hit_locked(w->id, ARCL_WATCH_EXEC, pc, pc, 0, 0);
                     break;
                 }
                 continue;
@@ -165,7 +162,7 @@ static void check_common(uint32_t addr, uint8_t value, int is_write)
                 pc = m68000_get_reg(M68K_PC);
                 have_pc = 1;
             }
-            record_hit_locked(w->type, pc, addr, value, is_write, w->length);
+            record_hit_locked(w->id, w->type, pc, addr, value, is_write);
             break;
         }
     }
@@ -187,21 +184,22 @@ int arcl_watchpoint_is_active(void)
     return g_watch_active_count != 0;
 }
 
-int arcl_watchpoint_poll_hit(int *out_type, uint32_t *out_pc, uint32_t *out_addr,
-                              uint8_t *out_value, int *out_is_write, uint32_t *out_length)
+int arcl_watchpoint_poll_hit(arcl_watch_hit_t *out)
 {
     int hit;
     px68k_lock_enter(g_lock);
     hit = g_hit_pending;
     if (hit) {
-        *out_type = g_hit_type;
-        *out_pc = g_hit_pc;
-        *out_addr = g_hit_addr;
-        *out_value = g_hit_value;
-        *out_is_write = g_hit_is_write;
-        *out_length = g_hit_length;
+        *out = g_hit;
         g_hit_pending = 0;
     }
     px68k_lock_leave(g_lock);
     return hit;
+}
+
+void arcl_watchpoint_discard_hit(void)
+{
+    px68k_lock_enter(g_lock);
+    g_hit_pending = 0;
+    px68k_lock_leave(g_lock);
 }

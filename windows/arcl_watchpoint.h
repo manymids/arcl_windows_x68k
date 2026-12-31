@@ -55,11 +55,29 @@ int arcl_watchpoint_list(arcl_watch_info_t *out, int cap);
  * the current PC on every *other* bus access - still frame-granular
  * either way on the C68K backend). */
 
-/* Call once per frame, after retro_run() returns. Returns 1 if a
- * watchpoint or exec breakpoint fired during that frame and fills the
- * hit details (clearing the pending flag); 0 otherwise. */
-int arcl_watchpoint_poll_hit(int *out_type, uint32_t *out_pc, uint32_t *out_addr,
-                              uint8_t *out_value, int *out_is_write, uint32_t *out_length);
+/* One recorded hit (arcl_common_spec.md 12.10). The bus hook sees one
+ * byte per call, so size is always 1 and value is that byte. pc is the
+ * CPU's PC register when the access happened: on this core that is the
+ * PC the CPU core holds mid-instruction, not necessarily the first byte of
+ * the instruction (frame-granular stop either way, x68k_mcp.md 6.3). */
+typedef struct {
+    int id;
+    int type;
+    int is_write;
+    uint32_t pc;
+    uint32_t address;
+    uint32_t size;
+    uint32_t value;
+} arcl_watch_hit_t;
+
+/* Returns 1 and fills *out (clearing the pending hit) if a watchpoint or
+ * exec breakpoint fired since the last poll/discard; 0 otherwise. Only the
+ * first hit is kept until it is polled or discarded. */
+int arcl_watchpoint_poll_hit(arcl_watch_hit_t *out);
+/* Drops a pending hit (e.g. one left over from a run without until_break,
+ * an arcl_resume, or an arcl_read_mem of a watched address), so it cannot
+ * stop a later arcl_run (12.3). */
+void arcl_watchpoint_discard_hit(void);
 
 #ifdef __cplusplus
 }

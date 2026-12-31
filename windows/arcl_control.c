@@ -1,25 +1,28 @@
 #include "arcl_control.h"
 
+#include "arcl_paths.h"
 #include "arcl_watchpoint.h"
 #include "frontend_core.h"
 #include "mcp_json.h"
+#include "mcp_server.h" /* MCP_LAYER_* */
 
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include <windows.h>
 
-#define ARCL_MAX_SAVE_SLOTS 10
 #define ARCL_MAX_RUN_FRAMES 36000
 #define ARCL_REWIND_MAX_DEPTH 8
 #define ARCL_REWIND_MIN_INTERVAL 10
 
-typedef struct {
-    unsigned char *data;
-    size_t size;
-    unsigned long long frame;
-} arcl_save_slot_t;
+/* Save-state file (arcl_save_state / arcl_load_state, 12.9): an 8-byte
+ * magic, a format version, the ARCL frame counter and the core's
+ * retro_serialize blob. Little-endian. */
+#define ARCL_STATE_MAGIC "ARCLX68S"
+#define ARCL_STATE_VERSION 1u
+#define ARCL_STATE_HEADER_BYTES 32u
 
 /* arcl_rewind (L4, x68k_mcp.md 6.5/Phase4): a small fixed-depth ring of
  * full-state snapshots, auto-captured every `interval` frames by
@@ -38,7 +41,7 @@ struct arcl_control {
     HANDLE resume_thread;
     int resuming;
     unsigned long long frame;
-    arcl_save_slot_t saves[ARCL_MAX_SAVE_SLOTS];
+    arcl_control_info_t info;
     arcl_console_match_fn console_match;
     void *console_match_userdata;
 
@@ -63,16 +66,27 @@ struct arcl_control {
     double last_speed_percent;
 };
 
+/* Writes the 12.2 common fields (no braces) at out. Lock held. */
+static int write_common_locked(arcl_control_t *control, char *out, size_t out_size)
+{
+    return snprintf(out, out_size, "\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s",
+                    control->frame, control->resuming ? "running" : "paused",
+                    control->resuming ? "true" : "false");
+}
+
 static void write_state(arcl_control_t *control, char *out, size_t out_size, long frames_used)
 {
+    size_t used = 0;
+    mcp_json_appendf(out, out_size, &used, "{");
+    if (used < out_size)
+    {
+        int n = write_common_locked(control, out + used, out_size - used);
+        if (n > 0)
+            used = (size_t)n + used >= out_size ? out_size : used + (size_t)n;
+    }
     if (frames_used >= 0)
-        snprintf(out, out_size,
-                 "{\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"frames_used\":%ld}",
-                 control->frame, control->resuming ? "running" : "paused", frames_used);
-    else
-        snprintf(out, out_size,
-                 "{\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 control->frame, control->resuming ? "running" : "paused");
+        mcp_json_appendf(out, out_size, &used, ",\"frames_used\":%ld", frames_used);
+    mcp_json_appendf(out, out_size, &used, "}");
 }
 
 /* Must be called with control->lock held. Runs one frame, advances the
@@ -160,18 +174,6 @@ static void pause_and_join(arcl_control_t *control)
     }
 }
 
-static int get_slot(const char *request_json, long *slot, char *error, size_t error_size)
-{
-    if (!mcp_json_get_long_any(request_json, "slot", slot))
-        *slot = 0;
-    if (*slot < 0 || *slot >= ARCL_MAX_SAVE_SLOTS)
-    {
-        mcp_json_set_error(error, error_size, "slot must be between 0 and 9");
-        return 0;
-    }
-    return 1;
-}
-
 int arcl_control_init(arcl_control_t **out_control)
 {
     arcl_control_t *control;
@@ -191,8 +193,6 @@ void arcl_control_shutdown(arcl_control_t *control)
     if (!control)
         return;
     pause_and_join(control);
-    for (i = 0; i < ARCL_MAX_SAVE_SLOTS; i++)
-        free(control->saves[i].data);
     for (i = 0; i < ARCL_REWIND_MAX_DEPTH; i++)
         free(control->rewind_ring[i].data);
     DeleteCriticalSection(&control->lock);
@@ -239,7 +239,7 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
 
     if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (enable/disable/status/rewind)");
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'action' (enable/disable/status/rewind)");
         return 0;
     }
 
@@ -262,8 +262,8 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
                                  "{\"action\":\"enable\",\"interval\":%ld,\"depth\":%d",
                                  interval, ARCL_REWIND_MAX_DEPTH);
         used += (size_t)snprintf(result_json + used, result_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 control->frame, control->resuming ? "running" : "paused");
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s}",
+                 control->frame, control->resuming ? "running" : "paused", control->resuming ? "true" : "false");
         LeaveCriticalSection(&control->lock);
         return 1;
     }
@@ -283,8 +283,8 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
         control->rewind_next = 0;
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"disable\"");
         used += (size_t)snprintf(result_json + used, result_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 control->frame, control->resuming ? "running" : "paused");
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s}",
+                 control->frame, control->resuming ? "running" : "paused", control->resuming ? "true" : "false");
         LeaveCriticalSection(&control->lock);
         return 1;
     }
@@ -300,8 +300,8 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
             control->rewind_enabled ? "true" : "false", control->rewind_interval,
             ARCL_REWIND_MAX_DEPTH, control->rewind_count, total);
         used += (size_t)snprintf(result_json + used, result_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 control->frame, control->resuming ? "running" : "paused");
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s}",
+                 control->frame, control->resuming ? "running" : "paused", control->resuming ? "true" : "false");
         LeaveCriticalSection(&control->lock);
         return 1;
     }
@@ -317,7 +317,7 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
         if (steps < 1 || steps > control->rewind_count)
         {
             LeaveCriticalSection(&control->lock);
-            mcp_json_set_error(error_message, error_size, "not enough rewind history for that many steps");
+            mcp_json_set_error_code(error_message, error_size, "not_found", "not enough rewind history for that many steps");
             return 0;
         }
         /* rewind_next is the slot the *next* capture will overwrite, i.e.
@@ -326,7 +326,7 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
         if (!px68k_frontend_unserialize(control->rewind_ring[idx].data, control->rewind_ring[idx].size))
         {
             LeaveCriticalSection(&control->lock);
-            mcp_json_set_error(error_message, error_size, "core failed to restore rewind snapshot");
+            mcp_json_set_error_code(error_message, error_size, "internal", "core failed to restore rewind snapshot");
             return 0;
         }
         control->frame = control->rewind_ring[idx].frame;
@@ -337,8 +337,8 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
         control->rewind_next = idx;
         used = (size_t)snprintf(result_json, result_size, "{\"action\":\"rewind\",\"steps\":%ld", steps);
         used += (size_t)snprintf(result_json + used, result_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 control->frame, control->resuming ? "running" : "paused");
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s}",
+                 control->frame, control->resuming ? "running" : "paused", control->resuming ? "true" : "false");
         LeaveCriticalSection(&control->lock);
         return 1;
     }
@@ -412,12 +412,429 @@ void arcl_control_append_status(arcl_control_t *control, char *out, size_t out_s
     arcl_control_get_status(control, &frame, &running);
     if (frames_used >= 0)
         snprintf(out + used, out_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"frames_used\":%ld}",
-                 frame, running ? "running" : "paused", frames_used);
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s,\"frames_used\":%ld}",
+                 frame, running ? "running" : "paused", running ? "true" : "false", frames_used);
     else
         snprintf(out + used, out_size - used,
-                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\"}",
-                 frame, running ? "running" : "paused");
+                 ",\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"running\":%s}",
+                 frame, running ? "running" : "paused", running ? "true" : "false");
+}
+
+void arcl_control_set_info(arcl_control_t *control, const arcl_control_info_t *info)
+{
+    if (control && info)
+        control->info = *info;
+}
+
+unsigned arcl_control_layers(arcl_control_t *control)
+{
+    return control ? control->info.layers : 0;
+}
+
+void arcl_control_status_fields(void *userdata, char *machine, size_t machine_size,
+                                unsigned long long *frame, int *running)
+{
+    arcl_control_t *control = (arcl_control_t *)userdata;
+    if (machine && machine_size)
+        snprintf(machine, machine_size, "x68k");
+    if (control)
+        arcl_control_get_status(control, frame, running);
+}
+
+/* ---- arcl_save_state / arcl_load_state (12.9) ------------------------- */
+
+static void put_u32(unsigned char *p, uint32_t v)
+{
+    p[0] = (unsigned char)v; p[1] = (unsigned char)(v >> 8);
+    p[2] = (unsigned char)(v >> 16); p[3] = (unsigned char)(v >> 24);
+}
+
+static void put_u64(unsigned char *p, unsigned long long v)
+{
+    put_u32(p, (uint32_t)v);
+    put_u32(p + 4, (uint32_t)(v >> 32));
+}
+
+static uint32_t get_u32(const unsigned char *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static unsigned long long get_u64(const unsigned char *p)
+{
+    return (unsigned long long)get_u32(p) | ((unsigned long long)get_u32(p + 4) << 32);
+}
+
+/* Reads `slot` (a name, or an integer 0-9 taken as the name "0".."9") or
+ * `path` from the arguments and gives the file to use. slot_out is "" when
+ * a path was given. Neither given: slot "0" (the v0.5 default). */
+static int resolve_state_target(const char *request_json, int for_write,
+                                char *slot_out, size_t slot_size, char *file_out, size_t file_size,
+                                char *error_message, size_t error_size)
+{
+    int have_slot = mcp_json_has_key(request_json, "slot");
+    int have_path = mcp_json_has_key(request_json, "path");
+    long slot_num;
+
+    slot_out[0] = '\0';
+    if (have_slot && have_path)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "give either slot or path, not both");
+        return 0;
+    }
+    if (have_path)
+    {
+        char path[1024];
+        if (!mcp_json_get_string_any(request_json, "path", path, sizeof(path)))
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument", "path must be a string");
+            return 0;
+        }
+        return arcl_paths_resolve(path, for_write, 0, file_out, file_size, error_message, error_size);
+    }
+    if (!have_slot)
+        snprintf(slot_out, slot_size, "0");
+    else if (mcp_json_get_long_any(request_json, "slot", &slot_num))
+    {
+        if (slot_num < 0 || slot_num > 9)
+        {
+            mcp_json_set_error_code(error_message, error_size, "bad_argument",
+                "an integer slot must be 0-9 (it names the slot \"0\"..\"9\"); use a name for anything else");
+            return 0;
+        }
+        snprintf(slot_out, slot_size, "%ld", slot_num);
+    }
+    else if (!mcp_json_get_string_any(request_json, "slot", slot_out, slot_size))
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "slot must be a name of 1-64 characters from A-Z a-z 0-9 _ - (or an integer 0-9)");
+        return 0;
+    }
+    return arcl_paths_slot_file(slot_out, for_write, file_out, file_size, error_message, error_size);
+}
+
+static void write_target_fields(char *out, size_t out_size, size_t *used, const char *slot, const char *file)
+{
+    char *quoted_file = mcp_json_quote_alloc(file);
+    if (slot[0])
+        mcp_json_appendf(out, out_size, used, "\"slot\":\"%s\",", slot);
+    mcp_json_appendf(out, out_size, used, "\"path\":%s", quoted_file ? quoted_file : "\"\"");
+    free(quoted_file);
+}
+
+static int save_state_to_file(arcl_control_t *control, const char *request_json,
+                              char *result_json, size_t result_size,
+                              char *error_message, size_t error_size)
+{
+    char slot[80];
+    char file[1100];
+    char tmp[1110];
+    size_t size;
+    unsigned char *buf;
+    FILE *fp;
+    size_t used = 0;
+    int ok;
+
+    if (!resolve_state_target(request_json, 1, slot, sizeof(slot), file, sizeof(file), error_message, error_size))
+        return 0;
+    pause_and_join(control);
+    EnterCriticalSection(&control->lock);
+    size = px68k_frontend_serialize_size();
+    buf = size ? (unsigned char *)malloc(ARCL_STATE_HEADER_BYTES + size) : NULL;
+    if (!buf)
+    {
+        LeaveCriticalSection(&control->lock);
+        mcp_json_set_error_code(error_message, error_size, "internal", "failed to allocate the save-state buffer");
+        return 0;
+    }
+    memset(buf, 0, ARCL_STATE_HEADER_BYTES);
+    memcpy(buf, ARCL_STATE_MAGIC, 8);
+    put_u32(buf + 8, ARCL_STATE_VERSION);
+    put_u64(buf + 16, control->frame);
+    put_u64(buf + 24, (unsigned long long)size);
+    if (!px68k_frontend_serialize(buf + ARCL_STATE_HEADER_BYTES, size))
+    {
+        LeaveCriticalSection(&control->lock);
+        free(buf);
+        mcp_json_set_error_code(error_message, error_size, "internal", "core failed to serialize state");
+        return 0;
+    }
+    /* Write a temporary file first so a failed write never destroys the
+     * previous state under the same name. */
+    snprintf(tmp, sizeof(tmp), "%s.tmp", file);
+    fp = fopen(tmp, "wb");
+    ok = fp && fwrite(buf, 1, ARCL_STATE_HEADER_BYTES + size, fp) == ARCL_STATE_HEADER_BYTES + size;
+    if (fp && fclose(fp) != 0)
+        ok = 0;
+    if (ok)
+    {
+        remove(file);
+        ok = rename(tmp, file) == 0;
+    }
+    if (!ok)
+    {
+        remove(tmp);
+        LeaveCriticalSection(&control->lock);
+        free(buf);
+        mcp_json_set_error_code(error_message, error_size, "internal", "failed to write the save-state file");
+        return 0;
+    }
+    free(buf);
+    mcp_json_appendf(result_json, result_size, &used, "{");
+    write_target_fields(result_json, result_size, &used, slot, file);
+    mcp_json_appendf(result_json, result_size, &used, ",\"bytes\":%zu,", size);
+    if (used < result_size)
+    {
+        int n = write_common_locked(control, result_json + used, result_size - used);
+        used = (n > 0 && used + (size_t)n < result_size) ? used + (size_t)n : result_size;
+    }
+    mcp_json_appendf(result_json, result_size, &used, "}");
+    LeaveCriticalSection(&control->lock);
+    return 1;
+}
+
+static int load_state_from_file(arcl_control_t *control, const char *request_json,
+                                char *result_json, size_t result_size,
+                                char *error_message, size_t error_size)
+{
+    char slot[80];
+    char file[1100];
+    unsigned char header[ARCL_STATE_HEADER_BYTES];
+    unsigned long long frame, size;
+    unsigned char *buf;
+    FILE *fp;
+    size_t used = 0;
+
+    if (!resolve_state_target(request_json, 0, slot, sizeof(slot), file, sizeof(file), error_message, error_size))
+        return 0;
+    fp = fopen(file, "rb");
+    if (!fp)
+    {
+        char msg[1200];
+        snprintf(msg, sizeof(msg), "no saved state %s%s%s", slot[0] ? "in slot \"" : "at ",
+                 slot[0] ? slot : file, slot[0] ? "\"" : "");
+        mcp_json_set_error_code(error_message, error_size, "not_found", msg);
+        return 0;
+    }
+    if (fread(header, 1, sizeof(header), fp) != sizeof(header) || memcmp(header, ARCL_STATE_MAGIC, 8) != 0 ||
+        get_u32(header + 8) != ARCL_STATE_VERSION)
+    {
+        fclose(fp);
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "not a save-state file of this emulator (or of another format version)");
+        return 0;
+    }
+    frame = get_u64(header + 16);
+    size = get_u64(header + 24);
+    if (size == 0 || size > (512ull << 20) || size != (unsigned long long)px68k_frontend_serialize_size())
+    {
+        fclose(fp);
+        mcp_json_set_error_code(error_message, error_size, "bad_argument",
+            "the save-state file does not match this build's state size (other version or settings)");
+        return 0;
+    }
+    buf = (unsigned char *)malloc((size_t)size);
+    if (!buf || fread(buf, 1, (size_t)size, fp) != (size_t)size)
+    {
+        fclose(fp);
+        free(buf);
+        mcp_json_set_error_code(error_message, error_size, buf ? "bad_argument" : "internal",
+            buf ? "the save-state file is truncated" : "out of memory");
+        return 0;
+    }
+    fclose(fp);
+    pause_and_join(control);
+    EnterCriticalSection(&control->lock);
+    if (!px68k_frontend_unserialize(buf, (size_t)size))
+    {
+        LeaveCriticalSection(&control->lock);
+        free(buf);
+        mcp_json_set_error_code(error_message, error_size, "internal", "the core refused the saved state");
+        return 0;
+    }
+    free(buf);
+    control->frame = frame;
+    mcp_json_appendf(result_json, result_size, &used, "{");
+    write_target_fields(result_json, result_size, &used, slot, file);
+    mcp_json_appendf(result_json, result_size, &used, ",");
+    if (used < result_size)
+    {
+        int n = write_common_locked(control, result_json + used, result_size - used);
+        used = (n > 0 && used + (size_t)n < result_size) ? used + (size_t)n : result_size;
+    }
+    mcp_json_appendf(result_json, result_size, &used, "}");
+    LeaveCriticalSection(&control->lock);
+    return 1;
+}
+
+/* ---- arcl_status (12.11) ---------------------------------------------- */
+
+static int write_status(arcl_control_t *control, char *out, size_t out_size)
+{
+    static const struct { unsigned bit; const char *name; } LAYERS[] = {
+        { MCP_LAYER_L0, "l0" }, { MCP_LAYER_L1, "l1" }, { MCP_LAYER_L2, "l2" },
+        { MCP_LAYER_L3, "l3" }, { MCP_LAYER_L4, "l4" }
+    };
+    px68k_frame_t fr = px68k_frontend_get_frame();
+    double fps = px68k_frontend_get_fps();
+    size_t used = 0, i;
+    char *state_dir = mcp_json_quote_alloc(arcl_paths_state_dir());
+
+    if (!(fps > 1.0 && fps < 240.0))
+        fps = 55.46; /* X68000 31kHz mode, used until the core reports one */
+    mcp_json_appendf(out, out_size, &used, "{\"arcl_spec\":\"0.6\",\"server\":{\"name\":\"%s\",\"version\":\"%s\"},",
+                     control->info.server_name ? control->info.server_name : "px68k-arcl",
+                     control->info.server_version ? control->info.server_version : "0");
+    mcp_json_appendf(out, out_size, &used, "\"layers\":[\"control\"");
+    for (i = 0; i < sizeof(LAYERS) / sizeof(LAYERS[0]); i++)
+        if (control->info.layers & LAYERS[i].bit)
+            mcp_json_appendf(out, out_size, &used, ",\"%s\"", LAYERS[i].name);
+    mcp_json_appendf(out, out_size, &used, "],\"fps\":%.4f,\"screen\":{\"width\":%u,\"height\":%u},",
+                     fps, fr.valid ? fr.width : 0u, fr.valid ? fr.height : 0u);
+    mcp_json_appendf(out, out_size, &used, "\"features\":[\"named_states\",\"audio\",\"watchpoints\",\"rewind\",\"snapshots\"],");
+    mcp_json_appendf(out, out_size, &used,
+                     "\"config\":{\"cpu\":\"%s\",\"clock_mhz\":%d,\"ram_mb\":%d,\"ext_mem\":\"%s\",\"state_dir\":%s,\"allow_roots\":%d},",
+                     control->info.cpu ? control->info.cpu : "68000",
+                     control->info.clock_mhz ? control->info.clock_mhz : 10,
+                     control->info.ram_mb ? control->info.ram_mb : 2,
+                     control->info.ext_mem == 1 ? "ts6be16" : control->info.ext_mem == 2 ? "256mb" : "off",
+                     state_dir ? state_dir : "\"\"", arcl_paths_allow_root_count());
+    free(state_dir);
+    EnterCriticalSection(&control->lock);
+    if (used < out_size)
+    {
+        int n = write_common_locked(control, out + used, out_size - used);
+        used = (n > 0 && used + (size_t)n < out_size) ? used + (size_t)n : out_size;
+    }
+    LeaveCriticalSection(&control->lock);
+    mcp_json_appendf(out, out_size, &used, "}");
+    return 1;
+}
+
+/* ---- arcl_run (12.3 / 12.10) ------------------------------------------ */
+
+static int handle_run(arcl_control_t *control, const char *request_json,
+                      char *result_json, size_t result_size,
+                      char *error_message, size_t error_size)
+{
+    char text_match[128];
+    int have_match;
+    char matched_line[256];
+    int until_break = 0;
+    long frames;
+    long i;
+    const char *stop_reason = "frames";
+    arcl_watch_hit_t hit;
+    int baseline = 0;
+    size_t used = 0;
+
+    memset(&hit, 0, sizeof(hit));
+    if (mcp_json_has_key(request_json, "text_match") &&
+        !mcp_json_get_string_any(request_json, "text_match", text_match, sizeof(text_match)))
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "text_match must be a string of at most 127 bytes");
+        return 0;
+    }
+    have_match = mcp_json_get_string_any(request_json, "text_match", text_match, sizeof(text_match)) && text_match[0];
+    mcp_json_get_bool_any(request_json, "until_break", &until_break);
+    if (!mcp_json_get_long_any(request_json, "frames", &frames))
+        frames = 1;
+    if (frames < 1 || frames > ARCL_MAX_RUN_FRAMES)
+    {
+        mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 36000");
+        return 0;
+    }
+    if (have_match && !(control->info.layers & MCP_LAYER_L1))
+    {
+        mcp_json_set_error_code(error_message, error_size, "layer_disabled", "text_match needs layer l1 (--mcp-layers)");
+        return 0;
+    }
+    if (until_break && !(control->info.layers & MCP_LAYER_L2))
+    {
+        mcp_json_set_error_code(error_message, error_size, "layer_disabled", "until_break needs layer l2 (--mcp-layers)");
+        return 0;
+    }
+    if (have_match && !control->console_match)
+    {
+        mcp_json_set_error_code(error_message, error_size, "unsupported", "no console decoder is available for text_match");
+        return 0;
+    }
+
+    pause_and_join(control);
+    EnterCriticalSection(&control->lock);
+    matched_line[0] = '\0';
+    /* 12.3: a hit recorded before this call (by a run without until_break,
+     * by arcl_resume, or by arcl_read_mem of a watched byte) must not stop
+     * this run. */
+    arcl_watchpoint_discard_hit();
+    if (have_match)
+    {
+        char ignored[8];
+        baseline = control->console_match(control->console_match_userdata, text_match, ignored, sizeof(ignored));
+    }
+    for (i = 0; i < frames; i++)
+    {
+        advance_frame(control);
+        if (arcl_watchpoint_poll_hit(&hit))
+        {
+            if (until_break)
+            {
+                i++; /* this frame counts toward frames_used */
+                stop_reason = "breakpoint";
+                break;
+            }
+            /* recorded but not asked to stop on (12.3): drop it */
+        }
+        if (have_match)
+        {
+            int count = control->console_match(control->console_match_userdata, text_match,
+                                               matched_line, sizeof(matched_line));
+            if (count > baseline)
+            {
+                i++;
+                stop_reason = "text_match";
+                break;
+            }
+            if (count < baseline)
+                baseline = count; /* text scrolled away: a later reappearance is new */
+        }
+    }
+
+    mcp_json_appendf(result_json, result_size, &used, "{\"frames_used\":%ld,\"stop_reason\":\"%s\"", i, stop_reason);
+    if (strcmp(stop_reason, "text_match") == 0)
+    {
+        char *quoted_line = mcp_json_quote_alloc(matched_line);
+        mcp_json_appendf(result_json, result_size, &used, ",\"matched_line\":%s", quoted_line ? quoted_line : "\"\"");
+        free(quoted_line);
+    }
+    else if (strcmp(stop_reason, "breakpoint") == 0)
+    {
+        static const char *const type_names[4] = { "exec", "read", "write", "access" };
+        char description[200];
+        if (hit.type == ARCL_WATCH_EXEC)
+            snprintf(description, sizeof(description),
+                     "execution reached 0x%06x (exec breakpoint %d; seen at the next bus access, frame-granular stop)",
+                     (unsigned)hit.address, hit.id);
+        else
+            snprintf(description, sizeof(description),
+                     "%s of 0x%02x (1 byte) %s 0x%06x by the instruction at 0x%06x (watchpoint %d)",
+                     hit.is_write ? "write" : "read", (unsigned)hit.value, hit.is_write ? "to" : "from",
+                     (unsigned)hit.address, (unsigned)hit.pc, hit.id);
+        mcp_json_appendf(result_json, result_size, &used,
+            ",\"break\":{\"id\":%d,\"type\":\"%s\",\"pc\":\"0x%06x\",\"address\":\"0x%06x\",\"size\":%u,"
+            "\"value\":\"0x%02x\",\"is_write\":%s,\"description\":\"%s\"}",
+            hit.id, type_names[hit.type & 3], (unsigned)hit.pc, (unsigned)hit.address, (unsigned)hit.size,
+            (unsigned)hit.value, hit.is_write ? "true" : "false", description);
+    }
+    mcp_json_appendf(result_json, result_size, &used, ",");
+    if (used < result_size)
+    {
+        int n = write_common_locked(control, result_json + used, result_size - used);
+        used = (n > 0 && used + (size_t)n < result_size) ? used + (size_t)n : result_size;
+    }
+    mcp_json_appendf(result_json, result_size, &used, "}");
+    LeaveCriticalSection(&control->lock);
+    return 1;
 }
 
 int arcl_control_call(const char *name, const char *request_json, void *userdata,
@@ -425,19 +842,12 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
                       char *error_message, size_t error_size)
 {
     arcl_control_t *control = (arcl_control_t *)userdata;
-    long frames;
-    long slot;
 
     if (!control || !name || !result_json || !error_message)
         return 0;
     error_message[0] = '\0';
     if (strcmp(name, "arcl_status") == 0)
-    {
-        EnterCriticalSection(&control->lock);
-        write_state(control, result_json, result_size, -1);
-        LeaveCriticalSection(&control->lock);
-        return 1;
-    }
+        return write_status(control, result_json, result_size);
     if (strcmp(name, "arcl_pause") == 0)
     {
         pause_and_join(control);
@@ -459,7 +869,7 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
             {
                 control->resuming = 0;
                 LeaveCriticalSection(&control->lock);
-                mcp_json_set_error(error_message, error_size, "failed to start emulator thread");
+                mcp_json_set_error_code(error_message, error_size, "internal", "failed to start emulator thread");
                 return 0;
             }
         }
@@ -468,80 +878,7 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
         return 1;
     }
     if (strcmp(name, "arcl_run") == 0)
-    {
-        char text_match[128];
-        int have_match = mcp_json_get_string_any(request_json, "text_match", text_match, sizeof(text_match));
-        char matched_line[256];
-        int until_break = 0;
-        long i;
-        const char *stop_reason = "frames";
-        int hit_type = 0, hit_is_write = 0;
-        uint32_t hit_pc = 0, hit_addr = 0, hit_length = 0;
-        uint8_t hit_value = 0;
-
-        mcp_json_get_bool_any(request_json, "until_break", &until_break);
-        if (!mcp_json_get_long_any(request_json, "frames", &frames))
-            frames = 1;
-        if (frames < 1 || frames > ARCL_MAX_RUN_FRAMES)
-        {
-            mcp_json_set_error(error_message, error_size, "frames must be between 1 and 36000");
-            return 0;
-        }
-
-        pause_and_join(control);
-        EnterCriticalSection(&control->lock);
-        matched_line[0] = '\0';
-        for (i = 0; i < frames; i++)
-        {
-            advance_frame(control);
-            if (until_break &&
-                arcl_watchpoint_poll_hit(&hit_type, &hit_pc, &hit_addr, &hit_value, &hit_is_write, &hit_length))
-            {
-                i++; /* this frame counts toward frames_used */
-                stop_reason = "breakpoint";
-                break;
-            }
-            if (have_match && control->console_match &&
-                control->console_match(control->console_match_userdata, text_match,
-                                        matched_line, sizeof(matched_line)))
-            {
-                i++; /* this frame counts toward frames_used */
-                stop_reason = "text_match";
-                break;
-            }
-        }
-        {
-            /* arcl_common_spec.md 4.7: stop_reason is required on every
-             * arcl_run response, not just early-stop ones - "frames" here
-             * means "ran the full request, no earlier condition fired". */
-            char quoted_line[300];
-            size_t used = (size_t)snprintf(result_json, result_size,
-                "{\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"%s\",\"frames_used\":%ld,\"stop_reason\":\"%s\"",
-                control->frame, control->resuming ? "running" : "paused", i, stop_reason);
-            if (strcmp(stop_reason, "text_match") == 0 && used < result_size)
-            {
-                mcp_json_write_quoted(matched_line, quoted_line, sizeof(quoted_line));
-                used += (size_t)snprintf(result_json + used, result_size - used,
-                                          ",\"matched_line\":%s", quoted_line);
-            }
-            else if (strcmp(stop_reason, "breakpoint") == 0 && used < result_size)
-            {
-                /* x68k_mcp.md 6.3: pc is the executing instruction's PC, not
-                 * a fetch pointer; exec-type hits report pc == addr since
-                 * they are detected by polling pc itself (arcl_watchpoint.c). */
-                static const char *const type_names[4] = { "exec", "read", "write", "access" };
-                used += (size_t)snprintf(result_json + used, result_size - used,
-                    ",\"breakpoint\":{\"type\":\"%s\",\"pc\":\"0x%x\",\"address\":\"0x%x\","
-                    "\"value\":\"0x%x\",\"is_write\":%s,\"length\":%u}",
-                    type_names[hit_type & 3], (unsigned)hit_pc, (unsigned)hit_addr,
-                    (unsigned)hit_value, hit_is_write ? "true" : "false", (unsigned)hit_length);
-            }
-            if (used < result_size)
-                snprintf(result_json + used, result_size - used, "}");
-        }
-        LeaveCriticalSection(&control->lock);
-        return 1;
-    }
+        return handle_run(control, request_json, result_json, result_size, error_message, error_size);
     if (strcmp(name, "arcl_reset") == 0)
     {
         pause_and_join(control);
@@ -553,56 +890,9 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
         return 1;
     }
     if (strcmp(name, "arcl_save_state") == 0)
-    {
-        size_t size;
-        arcl_save_slot_t *save;
-        if (!get_slot(request_json, &slot, error_message, error_size))
-            return 0;
-        pause_and_join(control);
-        EnterCriticalSection(&control->lock);
-        size = px68k_frontend_serialize_size();
-        save = &control->saves[slot];
-        if (size == 0 || (save->size != size && !(save->data = (unsigned char *)realloc(save->data, size))))
-        {
-            LeaveCriticalSection(&control->lock);
-            mcp_json_set_error(error_message, error_size, "failed to allocate save-state buffer");
-            return 0;
-        }
-        save->size = size;
-        if (!px68k_frontend_serialize(save->data, save->size))
-        {
-            LeaveCriticalSection(&control->lock);
-            mcp_json_set_error(error_message, error_size, "core failed to serialize state");
-            return 0;
-        }
-        save->frame = control->frame;
-        snprintf(result_json, result_size,
-                 "{\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"paused\",\"slot\":%ld,\"bytes\":%zu}",
-                 control->frame, slot, save->size);
-        LeaveCriticalSection(&control->lock);
-        return 1;
-    }
+        return save_state_to_file(control, request_json, result_json, result_size, error_message, error_size);
     if (strcmp(name, "arcl_load_state") == 0)
-    {
-        arcl_save_slot_t *save;
-        if (!get_slot(request_json, &slot, error_message, error_size))
-            return 0;
-        pause_and_join(control);
-        EnterCriticalSection(&control->lock);
-        save = &control->saves[slot];
-        if (!save->data || !px68k_frontend_unserialize(save->data, save->size))
-        {
-            LeaveCriticalSection(&control->lock);
-            mcp_json_set_error(error_message, error_size, "save-state slot is empty or incompatible");
-            return 0;
-        }
-        control->frame = save->frame;
-        snprintf(result_json, result_size,
-                 "{\"machine\":\"x68k\",\"frame\":%llu,\"state\":\"paused\",\"slot\":%ld}",
-                 control->frame, slot);
-        LeaveCriticalSection(&control->lock);
-        return 1;
-    }
-    mcp_json_set_error(error_message, error_size, "Unknown tool");
+        return load_state_from_file(control, request_json, result_json, result_size, error_message, error_size);
+    mcp_json_set_error_code(error_message, error_size, "unsupported", "unknown control tool");
     return 0;
 }
