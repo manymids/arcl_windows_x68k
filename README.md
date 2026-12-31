@@ -108,8 +108,14 @@ windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-
 MCP モードでは、実行ファイルが標準入力・標準出力で改行区切りの JSON-RPC 2.0 を処理します。標準出力は MCP プロトコル専用のため、端末上で直接操作する用途には向きません。MCP クライアントから stdio サーバーとして起動してください。
 
 ```powershell
-windows\build\arcl_windows_x68k.exe --mcp --mcp-layers all --system-dir px68k\system C:\X68000\HUMAN302.XDF
+windows\build\arcl_windows_x68k.exe --mcp --mcp-layers all --system-dir px68k\system --arcl-allow-root C:\X68000 C:\X68000\HUMAN302.XDF
 ```
+
+| オプション | 意味 |
+|---|---|
+| `--mcp-layers LIST` | 提供するレイヤー（`l0`〜`l4` のカンマ区切りか `all`。`control` は常に有効で、書いてもよい）。省略時は `l0,l1` |
+| `--arcl-state-dir DIR` | `arcl_save_state` の名前付きスロットを置くフォルダ。省略時は実行ファイルと同じ場所の `arcl-state` |
+| `--arcl-allow-root DIR` | MCP からホストのファイルを読み書きしてよいフォルダ（複数指定可）。`arcl_host_dir`、`arcl_mount`、各 tool の `path` はこの中だけ。相対パスは最初のフォルダから。指定しなければホストのファイルには触れません |
 
 MCP モードでも既定では SDL2 ウィンドウを表示します。AI に操作を任せながら画面を確認でき、`F5` により GUI 側から一時停止・再開できます。GUI ウィンドウを表示せずにバックグラウンド（ヘッドレス）で実行したい場合は `--no-window` オプションを指定してください。起動直後のエミュレータは停止状態です。クライアントから `arcl_run` または `arcl_resume` を呼び出すまで、エミュレーションは進みません。
 
@@ -138,12 +144,27 @@ Copy-Item .mcp.json.example .mcp.json
 
 各 tool の正確な入力・出力形式は、MCP 接続後の `tools/list` が返す JSON Schema を参照してください。L2 以降にはエミュレート中の状態を書き換える機能が含まれるため、信頼できる MCP クライアントだけに接続してください。
 
+### ARCL 共通仕様 v0.6
+
+このサーバーは `arcl_common_spec.md` 12 章（統合プロファイル、v0.6）に合わせています。`arcl_status` は `arcl_spec: "0.6"` を返します。主な約束は次のとおりです。
+
+- 返事: 成功は JSON テキストと `structuredContent`（同じ内容）。失敗は `isError: true` と `{"error": {"code", "message"}, ...}`。どちらにも `machine` `frame` `state` `running` が付きます。code は `bad_argument` `unknown_key` `layer_disabled` `limit_exceeded` `unsupported` `not_found` `path_denied` `busy` `internal`。
+- 読めない行は -32700（id は null）を返して次の行へ進みます。知らない tool や提供していないレイヤーの tool、型の違う引数（`"frames":"5"` など）は -32602 です。
+- 番地は整数か、`0x` / `$` を前に付けるか `h` を後ろに付けた 16 進文字列。何も付かない文字列（`"1000"`）は `bad_argument` です。バイト列は `data`（小文字 16 進）。
+- `arcl_save_state` / `arcl_load_state` の `slot` は名前（`[A-Za-z0-9_-]{1,64}`）で、状態フォルダの `<slot>.x68s` に保存され、終了しても残ります。整数 0〜9 は名前 "0"〜"9" として受け付けます。`path`（許可フォルダの中）も使えます。
+- キー名は大文字小文字を区別しません。返事は小文字の正式名です。X68000 固有のキーは `rollup` `rolldown` `undo` `help` `clr` `capslock` `kigou` `break` `opt1` `opt2` `kp0`〜`kp9` `kp_period` `kp_enter` `kp_plus` `kp_minus` `kp_multiply` `kp_divide` `kp_equals`。`equal` は `caret`（`-` の右の ^ キー）の別名です。`xf1`〜`xf5` `kana` `romaji` `code` `hiragana` `zenkaku` `copy` はこのコアの入力経路では押せません。`f12`（コアのメニュー）と `touroku`（MIDI 切替）は拒否します。
+- `arcl_key` / `arcl_joypad` / `arcl_mouse` の `tap` はちょうど `frames` フレーム進めます。`arcl_type` は `typed` と `dropped`（キーの無い文字は飛ばして数える）を返します。
+- `arcl_input_macro` の手順は `{"tool": "arcl_key", "args": {...}}`（古い `op` 形式も受け付けます）。全手順を先に検査し、返事は `steps_completed` `frames_used` `results`、失敗時は `failed_step` と `error`。
+- `arcl_screenshot` の画像は MCP の image ブロックで返ります（`image_png_base64` 欄は廃止）。`arcl_console_read` は `lines`（行の配列）を返します。`arcl_audio_record` は `frames` を進めながら録音します（古い start/stop/status も使えます）。
+- `arcl_run` の `until_break` は指定したときだけ止まります。指定しない実行中のヒットや、それ以前のヒットで次の実行が止まることはありません。`text_match` は呼び出し後に新しく現れた文字だけに反応します。
+- `arcl_step` は一覧から外しました（C68K コアは命令単位で止められません）。
+
 ## 既知の制約
 
-- `arcl_type`、`arcl_command`、`arcl_mount` では `:`、`*`、`^`、`_`、`~` を入力できません。
+- `arcl_type` と `arcl_command` では `^`、`_`、`~` と ASCII 以外の文字を入力できません（`arcl_type` は飛ばして `dropped` に数え、`arcl_command` は何も打たずにエラーにします）。
 - `arcl_console_read` は半角文字の認識を対象とします。全角文字・漢字は `?` として表示される場合があります。
-- `arcl_step` による命令単位のステップ実行はサポートしません。代わりに `arcl_run(frames=1)`、または exec ブレークポイントと `arcl_run(until_break=true)` を使用してください。
-- ブレークポイントおよび watchpoint の停止精度はフレーム単位です。
+- 命令単位のステップ実行（`arcl_step`）はありません。代わりに `arcl_run(frames=1)`、または exec ブレークポイントと `arcl_run(until_break=true)` を使用してください。
+- ブレークポイントおよび watchpoint の停止精度はフレーム単位です。ヒット報告の `pc` はアクセス時に CPU が持っていた PC で、命令の先頭番地とは限りません。`size` は常に 1（バスのフックが 1 バイト単位のため）です。
 - `x68k_opm` はこのフロントエンド独自の追跡状態です。セーブステートをロードした直後は、ゲストが OPM レジスタを書き込むまで値が 0 と表示されることがあります。
 
 ## リポジトリ構成

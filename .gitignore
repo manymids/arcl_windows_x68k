@@ -57,3 +57,7 @@ px68k/system/keropi/config
 
 # Same for the Codex CLI's MCP config.
 /.codex/config.toml
+
+# ARCL save states (arcl_save_state): machine RAM/ROM contents - keep local
+arcl-state/
+*.x68s

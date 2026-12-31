@@ -103,8 +103,14 @@ windows\build\arcl_windows_x68k.exe --system-dir px68k\system --cpu 68030 --ext-
 In MCP mode, the executable processes newline-delimited JSON-RPC 2.0 through standard input and output. Standard output is reserved for MCP messages, so start it as a stdio server from an MCP client rather than using it directly in a terminal.
 
 ```powershell
-windows\build\arcl_windows_x68k.exe --mcp --mcp-layers all --system-dir px68k\system C:\X68000\HUMAN302.XDF
+windows\build\arcl_windows_x68k.exe --mcp --mcp-layers all --system-dir px68k\system --arcl-allow-root C:\X68000 C:\X68000\HUMAN302.XDF
 ```
+
+| Option | Meaning |
+|---|---|
+| `--mcp-layers LIST` | Layers to offer (comma-separated `l0`..`l4`, or `all`; `control` is always on and may be listed). Default `l0,l1` |
+| `--arcl-state-dir DIR` | Folder for `arcl_save_state` named slots. Default: `arcl-state` beside the executable |
+| `--arcl-allow-root DIR` | Folder MCP tools may read and write host files in (repeatable). `arcl_host_dir`, `arcl_mount` and every tool's `path` must lie inside one; a relative path is taken from the first. Without it, no host file access |
 
 The SDL2 window remains available by default in MCP mode. A person can observe the agent's actions and use `F5` to pause or resume execution. If you prefer to run headless in the background without opening a GUI window, pass the `--no-window` option. The emulator starts paused; it advances only after the client calls `arcl_run` or `arcl_resume`.
 
@@ -133,12 +139,27 @@ Copy-Item .mcp.json.example .mcp.json
 
 Use the JSON Schema returned by `tools/list` after connecting for the exact input and output contract of each tool. L2 and higher include operations that can modify emulated state; connect only trusted MCP clients.
 
+### ARCL common spec v0.6
+
+The server follows chapter 12 of `arcl_common_spec.md` (the unified profile, v0.6); `arcl_status` reports `arcl_spec: "0.6"`. In short:
+
+- Replies: success is a JSON text block plus the same payload as `structuredContent`; failure is `isError: true` with `{"error": {"code", "message"}, ...}`. Both carry `machine`, `frame`, `state` and `running`. Codes: `bad_argument`, `unknown_key`, `layer_disabled`, `limit_exceeded`, `unsupported`, `not_found`, `path_denied`, `busy`, `internal`.
+- An unreadable line gets -32700 (id null) and the server reads on. An unknown tool, a tool of a layer not offered, or an argument of the wrong type (`"frames":"5"`) is -32602.
+- Addresses: an integer, or a hex string with a `0x`/`$` prefix or an `h` suffix. A bare string (`"1000"`) is `bad_argument`. Byte strings are `data` (lower-case hex).
+- `arcl_save_state`/`arcl_load_state`: `slot` is a name (`[A-Za-z0-9_-]{1,64}`) saved as `<slot>.x68s` in the state folder, so it survives the process; an integer 0-9 is taken as the name "0".."9". `path` (inside an allow root) works too.
+- Key names are case-insensitive; replies use the canonical lower-case name. X68000 keys: `rollup` `rolldown` `undo` `help` `clr` `capslock` `kigou` `break` `opt1` `opt2` `kp0`-`kp9` `kp_period` `kp_enter` `kp_plus` `kp_minus` `kp_multiply` `kp_divide` `kp_equals`. `equal` is an alias of `caret` (the ^ key right of `-`). `xf1`-`xf5`, `kana`, `romaji`, `code`, `hiragana`, `zenkaku` and `copy` cannot be reached through this core's input path; `f12` (core menu) and `touroku` (MIDI toggle) are refused.
+- `tap` on `arcl_key`/`arcl_joypad`/`arcl_mouse` advances exactly `frames` frames. `arcl_type` returns `typed` and `dropped` (characters without a key are skipped and counted).
+- `arcl_input_macro` steps are `{"tool": "arcl_key", "args": {...}}` (the old `op` form is still accepted). All steps are checked first; the reply has `steps_completed`, `frames_used` and `results`, plus `failed_step` and `error` on failure.
+- `arcl_screenshot` returns the picture as an MCP image block (the `image_png_base64` field is gone). `arcl_console_read` returns `lines`. `arcl_audio_record` records while advancing `frames` (the old start/stop/status form still works).
+- `arcl_run` stops on a breakpoint only with `until_break: true`; a hit from an earlier call or from a run without it never stops a later run. `text_match` reacts only to text that appears after the call.
+- `arcl_step` is no longer listed (the C68K core cannot stop per instruction).
+
 ## Known limitations
 
-- `arcl_type`, `arcl_command`, and `arcl_mount` cannot enter `:`, `*`, `^`, `_`, or `~`.
+- `arcl_type` and `arcl_command` cannot enter `^`, `_`, `~` or non-ASCII characters (`arcl_type` skips them and counts them in `dropped`; `arcl_command` types nothing and fails).
 - `arcl_console_read` recognizes half-width characters. Full-width characters and kanji may appear as `?`.
-- Instruction-level stepping through `arcl_step` is unsupported. Use `arcl_run(frames=1)` or an exec breakpoint with `arcl_run(until_break=true)`.
-- Breakpoints and watchpoints stop at frame granularity.
+- There is no instruction-level stepping (`arcl_step`). Use `arcl_run(frames=1)` or an exec breakpoint with `arcl_run(until_break=true)`.
+- Breakpoints and watchpoints stop at frame granularity. The `pc` of a hit is the PC the CPU held at the access, not necessarily the instruction's first byte; `size` is always 1 (the bus hook is byte-wide).
 - `x68k_opm` is frontend-maintained observation state, not part of save states. Its values may remain zero after loading a state until the guest writes OPM registers again.
 
 ## Repository layout
