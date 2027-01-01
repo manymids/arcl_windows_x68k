@@ -157,6 +157,8 @@ Copy-Item .mcp.json.example .mcp.json
 - `arcl_input_macro` の手順は `{"tool": "arcl_key", "args": {...}}`（古い `op` 形式も受け付けます）。全手順を先に検査し、返事は `steps_completed` `frames_used` `results`、失敗時は `failed_step` と `error`。
 - `arcl_screenshot` の画像は MCP の image ブロックで返ります（`image_png_base64` 欄は廃止）。`arcl_console_read` は `lines`（行の配列）を返します。`arcl_audio_record` は `frames` を進めながら録音します（古い start/stop/status も使えます）。
 - `arcl_run` の `until_break` は指定したときだけ止まります。指定しない実行中のヒットや、それ以前のヒットで次の実行が止まることはありません。`text_match` は呼び出し後に新しく現れた文字だけに反応します。
+- `arcl_resume` で動かしている間にブレークポイント・watchpoint に当たると、デバッガと同じく止まります。`state` は `"paused"` になり（当たったフレームの終わりで止まります）、次に進める・リセット・ロードするまで `arcl_status` と `arcl_pause` の返事に `break`（`arcl_run` と同じ形）が付きます。
+- レジスタの値（`arcl_registers` `arcl_write_registers` `arcl_stack`）は `"0x"` と小文字 16 進の文字列です。入力は番地と同じく整数か 16 進文字列です。
 - `arcl_step` は一覧から外しました（C68K コアは命令単位で止められません）。
 
 ## 既知の制約
@@ -164,7 +166,7 @@ Copy-Item .mcp.json.example .mcp.json
 - `arcl_type` と `arcl_command` では `^`、`_`、`~` と ASCII 以外の文字を入力できません（`arcl_type` は飛ばして `dropped` に数え、`arcl_command` は何も打たずにエラーにします）。
 - `arcl_console_read` は半角文字の認識を対象とします。全角文字・漢字は `?` として表示される場合があります。
 - 命令単位のステップ実行（`arcl_step`）はありません。代わりに `arcl_run(frames=1)`、または exec ブレークポイントと `arcl_run(until_break=true)` を使用してください。
-- ブレークポイントおよび watchpoint の停止精度はフレーム単位です。ヒット報告の `pc` はアクセス時に CPU が持っていた PC で、命令の先頭番地とは限りません。`size` は常に 1（バスのフックが 1 バイト単位のため）です。
+- ブレークポイントおよび watchpoint の停止精度はフレーム単位です（当たったフレームは最後まで進みます）。ヒット報告の `pc` はアクセス時に CPU が持っていた PC で、命令の先頭番地とは限りません。`size` は常に 1 で、`value` はその 1 バイトです（バスのフックが 1 バイト単位のため）。exec ブレークポイントは、PC が範囲に入った後の次のバスアクセスで気づきます（命令の読み込みでは気づきません）。
 - `x68k_opm` はこのフロントエンド独自の追跡状態です。セーブステートをロードした直後は、ゲストが OPM レジスタを書き込むまで値が 0 と表示されることがあります。
 
 ## リポジトリ構成

@@ -152,6 +152,8 @@ The server follows chapter 12 of `arcl_common_spec.md` (the unified profile, v0.
 - `arcl_input_macro` steps are `{"tool": "arcl_key", "args": {...}}` (the old `op` form is still accepted). All steps are checked first; the reply has `steps_completed`, `frames_used` and `results`, plus `failed_step` and `error` on failure.
 - `arcl_screenshot` returns the picture as an MCP image block (the `image_png_base64` field is gone). `arcl_console_read` returns `lines`. `arcl_audio_record` records while advancing `frames` (the old start/stop/status form still works).
 - `arcl_run` stops on a breakpoint only with `until_break: true`; a hit from an earlier call or from a run without it never stops a later run. `text_match` reacts only to text that appears after the call.
+- A breakpoint or watchpoint hit during `arcl_resume` stops the machine like a debugger: `state` becomes `"paused"` (after the frame that hit), and `arcl_status` and `arcl_pause` carry `break` (same shape as `arcl_run`'s) until the machine is advanced, reset or loaded again.
+- Register values (`arcl_registers`, `arcl_write_registers`, `arcl_stack`) are `"0x"` + lower-case hex strings; inputs take integers or hex strings like addresses.
 - `arcl_step` is no longer listed (the C68K core cannot stop per instruction).
 
 ## Known limitations
@@ -159,7 +161,7 @@ The server follows chapter 12 of `arcl_common_spec.md` (the unified profile, v0.
 - `arcl_type` and `arcl_command` cannot enter `^`, `_`, `~` or non-ASCII characters (`arcl_type` skips them and counts them in `dropped`; `arcl_command` types nothing and fails).
 - `arcl_console_read` recognizes half-width characters. Full-width characters and kanji may appear as `?`.
 - There is no instruction-level stepping (`arcl_step`). Use `arcl_run(frames=1)` or an exec breakpoint with `arcl_run(until_break=true)`.
-- Breakpoints and watchpoints stop at frame granularity. The `pc` of a hit is the PC the CPU held at the access, not necessarily the instruction's first byte; `size` is always 1 (the bus hook is byte-wide).
+- Breakpoints and watchpoints stop at frame granularity (the frame that hit is completed). The `pc` of a hit is the PC the CPU held at the access, not necessarily the instruction's first byte; `size` is always 1 and `value` is that one byte (the bus hook is byte-wide). An exec breakpoint is noticed at the next bus access after the PC enters its range, not on the instruction fetch.
 - `x68k_opm` is frontend-maintained observation state, not part of save states. Its values may remain zero after loading a state until the guest writes OPM registers again.
 
 ## Repository layout

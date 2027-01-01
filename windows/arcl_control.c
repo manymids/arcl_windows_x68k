@@ -64,7 +64,50 @@ struct arcl_control {
     int have_last_speed;
     double last_speed_fps;
     double last_speed_percent;
+
+    /* 12.3: a breakpoint/watchpoint hit while free running (arcl_resume)
+     * stops the machine like a debugger. The hit is kept here and reported
+     * as `break` by arcl_status and arcl_pause until the machine is next
+     * advanced, reset or loaded. */
+    int have_stop_break;
+    arcl_watch_hit_t stop_break;
 };
+
+/* Appends `,"break":{...}` (12.10 shape) for *hit. */
+static void append_break_json(char *out, size_t out_size, size_t *used, const arcl_watch_hit_t *hit)
+{
+    static const char *const type_names[4] = { "exec", "read", "write", "access" };
+    char description[200];
+    if (hit->type == ARCL_WATCH_EXEC)
+        snprintf(description, sizeof(description),
+                 "execution reached 0x%06x (exec breakpoint %d; seen at the next bus access, frame-granular stop)",
+                 (unsigned)hit->address, hit->id);
+    else
+        snprintf(description, sizeof(description),
+                 "%s of 0x%02x (1 byte) %s 0x%06x by the instruction at 0x%06x (watchpoint %d)",
+                 hit->is_write ? "write" : "read", (unsigned)hit->value, hit->is_write ? "to" : "from",
+                 (unsigned)hit->address, (unsigned)hit->pc, hit->id);
+    mcp_json_appendf(out, out_size, used,
+        ",\"break\":{\"id\":%d,\"type\":\"%s\",\"pc\":\"0x%06x\",\"address\":\"0x%06x\",\"size\":%u,"
+        "\"value\":\"0x%02x\",\"is_write\":%s,\"description\":\"%s\"}",
+        hit->id, type_names[hit->type & 3], (unsigned)hit->pc, (unsigned)hit->address, (unsigned)hit->size,
+        (unsigned)hit->value, hit->is_write ? "true" : "false", description);
+}
+
+/* Lock held. Records the real-time speed of the resume session that is
+ * ending now, while speed_start_tick/_frame still describe it -
+ * arcl_control_get_speed() has no other way to recover it once `resuming`
+ * flips back to 0. */
+static void snapshot_speed_locked(arcl_control_t *control)
+{
+    ULONGLONG now = GetTickCount64();
+    double elapsed = (double)(now - control->speed_start_tick) / 1000.0;
+    unsigned long long frames = control->frame - control->speed_start_frame;
+    double nominal = px68k_frontend_get_fps();
+    control->last_speed_fps = elapsed > 0.05 ? (double)frames / elapsed : 0.0;
+    control->last_speed_percent = nominal > 0.0 ? control->last_speed_fps / nominal * 100.0 : 0.0;
+    control->have_last_speed = 1;
+}
 
 /* Writes the 12.2 common fields (no braces) at out. Lock held. */
 static int write_common_locked(arcl_control_t *control, char *out, size_t out_size)
@@ -86,6 +129,8 @@ static void write_state(arcl_control_t *control, char *out, size_t out_size, lon
     }
     if (frames_used >= 0)
         mcp_json_appendf(out, out_size, &used, ",\"frames_used\":%ld", frames_used);
+    if (control->have_stop_break)
+        append_break_json(out, out_size, &used, &control->stop_break);
     mcp_json_appendf(out, out_size, &used, "}");
 }
 
@@ -133,13 +178,29 @@ static DWORD WINAPI resume_worker(LPVOID opaque)
     arcl_control_t *control = (arcl_control_t *)opaque;
     for (;;)
     {
+        arcl_watch_hit_t hit;
         EnterCriticalSection(&control->lock);
         if (!control->resuming)
         {
             LeaveCriticalSection(&control->lock);
             break;
         }
+        /* Only a hit made by the guest during this frame counts: a tool
+         * call between frames (e.g. arcl_read_mem of a watched byte) may
+         * have recorded one, and that must not stop the machine. */
+        arcl_watchpoint_discard_hit();
         advance_frame(control);
+        if (arcl_watchpoint_poll_hit(&hit))
+        {
+            /* 12.3: a hit while free running stops the machine like a
+             * debugger (frame-granular: the frame that hit is completed). */
+            control->stop_break = hit;
+            control->have_stop_break = 1;
+            snapshot_speed_locked(control);
+            control->resuming = 0;
+            LeaveCriticalSection(&control->lock);
+            break;
+        }
         LeaveCriticalSection(&control->lock);
         Sleep(1); /* Keep a control request responsive while running. */
     }
@@ -151,18 +212,7 @@ static void pause_and_join(arcl_control_t *control)
     HANDLE thread;
     EnterCriticalSection(&control->lock);
     if (control->resuming)
-    {
-        /* Snapshot the session that's ending now, while speed_start_tick/
-         * _frame still describe it - arcl_control_get_speed() has no other
-         * way to recover this once `resuming` flips back to 0. */
-        ULONGLONG now = GetTickCount64();
-        double elapsed = (double)(now - control->speed_start_tick) / 1000.0;
-        unsigned long long frames = control->frame - control->speed_start_frame;
-        double nominal = px68k_frontend_get_fps();
-        control->last_speed_fps = elapsed > 0.05 ? (double)frames / elapsed : 0.0;
-        control->last_speed_percent = nominal > 0.0 ? control->last_speed_fps / nominal * 100.0 : 0.0;
-        control->have_last_speed = 1;
-    }
+        snapshot_speed_locked(control);
     control->resuming = 0;
     thread = control->resume_thread;
     control->resume_thread = NULL;
@@ -330,6 +380,7 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
             return 0;
         }
         control->frame = control->rewind_ring[idx].frame;
+        control->have_stop_break = 0;
         /* Restoring to an older point invalidates anything captured after
          * it (their `frame` values would otherwise be >= the one we just
          * restored to, which is nonsensical for a rewind history). */
@@ -352,6 +403,8 @@ unsigned long long arcl_control_run_frames(arcl_control_t *control, long frames)
     unsigned long long result;
     pause_and_join(control);
     EnterCriticalSection(&control->lock);
+    if (frames > 0)
+        control->have_stop_break = 0; /* the machine moves on from the stop */
     for (long i = 0; i < frames; i++)
         advance_frame(control);
     result = control->frame;
@@ -373,6 +426,7 @@ void arcl_control_set_frame(arcl_control_t *control, unsigned long long frame)
 {
     EnterCriticalSection(&control->lock);
     control->frame = frame;
+    control->have_stop_break = 0; /* a restored state leaves the stop behind */
     LeaveCriticalSection(&control->lock);
 }
 
@@ -654,6 +708,7 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
     }
     free(buf);
     control->frame = frame;
+    control->have_stop_break = 0;
     mcp_json_appendf(result_json, result_size, &used, "{");
     write_target_fields(result_json, result_size, &used, slot, file);
     mcp_json_appendf(result_json, result_size, &used, ",");
@@ -706,6 +761,8 @@ static int write_status(arcl_control_t *control, char *out, size_t out_size)
         int n = write_common_locked(control, out + used, out_size - used);
         used = (n > 0 && used + (size_t)n < out_size) ? used + (size_t)n : out_size;
     }
+    if (control->have_stop_break)
+        append_break_json(out, out_size, &used, &control->stop_break);
     LeaveCriticalSection(&control->lock);
     mcp_json_appendf(out, out_size, &used, "}");
     return 1;
@@ -767,6 +824,7 @@ static int handle_run(arcl_control_t *control, const char *request_json,
      * by arcl_resume, or by arcl_read_mem of a watched byte) must not stop
      * this run. */
     arcl_watchpoint_discard_hit();
+    control->have_stop_break = 0;
     if (have_match)
     {
         char ignored[8];
@@ -808,24 +866,7 @@ static int handle_run(arcl_control_t *control, const char *request_json,
         free(quoted_line);
     }
     else if (strcmp(stop_reason, "breakpoint") == 0)
-    {
-        static const char *const type_names[4] = { "exec", "read", "write", "access" };
-        char description[200];
-        if (hit.type == ARCL_WATCH_EXEC)
-            snprintf(description, sizeof(description),
-                     "execution reached 0x%06x (exec breakpoint %d; seen at the next bus access, frame-granular stop)",
-                     (unsigned)hit.address, hit.id);
-        else
-            snprintf(description, sizeof(description),
-                     "%s of 0x%02x (1 byte) %s 0x%06x by the instruction at 0x%06x (watchpoint %d)",
-                     hit.is_write ? "write" : "read", (unsigned)hit.value, hit.is_write ? "to" : "from",
-                     (unsigned)hit.address, (unsigned)hit.pc, hit.id);
-        mcp_json_appendf(result_json, result_size, &used,
-            ",\"break\":{\"id\":%d,\"type\":\"%s\",\"pc\":\"0x%06x\",\"address\":\"0x%06x\",\"size\":%u,"
-            "\"value\":\"0x%02x\",\"is_write\":%s,\"description\":\"%s\"}",
-            hit.id, type_names[hit.type & 3], (unsigned)hit.pc, (unsigned)hit.address, (unsigned)hit.size,
-            (unsigned)hit.value, hit.is_write ? "true" : "false", description);
-    }
+        append_break_json(result_json, result_size, &used, &hit);
     mcp_json_appendf(result_json, result_size, &used, ",");
     if (used < result_size)
     {
@@ -859,8 +900,21 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
     if (strcmp(name, "arcl_resume") == 0)
     {
         EnterCriticalSection(&control->lock);
+        if (!control->resuming && control->resume_thread)
+        {
+            /* The last session stopped by itself on a hit (12.3); its
+             * thread has left or is leaving the loop. Join it first. */
+            HANDLE old = control->resume_thread;
+            control->resume_thread = NULL;
+            LeaveCriticalSection(&control->lock);
+            WaitForSingleObject(old, INFINITE);
+            CloseHandle(old);
+            EnterCriticalSection(&control->lock);
+        }
         if (!control->resuming)
         {
+            control->have_stop_break = 0;
+            arcl_watchpoint_discard_hit();
             control->resuming = 1;
             control->speed_start_tick = GetTickCount64();
             control->speed_start_frame = control->frame;
@@ -885,6 +939,7 @@ int arcl_control_call(const char *name, const char *request_json, void *userdata
         EnterCriticalSection(&control->lock);
         px68k_frontend_reset();
         control->frame = 0;
+        control->have_stop_break = 0;
         write_state(control, result_json, result_size, -1);
         LeaveCriticalSection(&control->lock);
         return 1;

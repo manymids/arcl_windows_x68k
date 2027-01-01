@@ -71,13 +71,17 @@ static const mcp_tool_definition_t g_control_tools[] = {
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":36000},"
       "\"text_match\":{\"type\":\"string\"},"
       "\"until_break\":{\"type\":\"boolean\"}},\"additionalProperties\":false}", 0 },
-    { "arcl_pause", "Common (arcl) Control. Stop continuous emulation without advancing the machine.",
+    { "arcl_pause", "Common (arcl) Control. Stop continuous emulation without advancing the machine. If the last "
+      "arcl_resume was stopped by a breakpoint hit, the reply carries `break` (12.10 shape).",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
-    { "arcl_resume", "Common (arcl) Control. Start continuous emulation; call arcl_pause before taking deterministic actions.",
+    { "arcl_resume", "Common (arcl) Control. Start continuous emulation; call arcl_pause before taking deterministic actions. "
+      "A breakpoint or watchpoint hit stops it like a debugger (state becomes paused, at the end of the frame that "
+      "hit); arcl_status and arcl_pause then report `break` until the machine is advanced, reset or loaded.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
     { "arcl_status",
       "Common (arcl) Control. Machine id, frame, running/paused state, arcl_spec \"0.6\", server, enabled layers, "
-      "fps of the real machine, current screen size, optional features and the machine configuration.",
+      "fps of the real machine, current screen size, optional features and the machine configuration; `break` "
+      "when free running was stopped by a breakpoint hit.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
     { "arcl_reset", "Common (arcl) Control. Reset the X68000 core and return paused at frame zero.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}", 0 },
@@ -265,7 +269,9 @@ static const mcp_tool_definition_t g_l2_tools[] = {
       "Common (arcl) L2 Action. add/remove/clear/list breakpoints and memory watchpoints (up to 8). add returns "
       "`id`; remove takes `id`; list returns `breakpoints`. type is exec/read/write/access; length (default 1) is "
       "the watched byte range. exec breakpoints are noticed at the next bus access, not on instruction fetch "
-      "(x68k_mcp.md 6.3). A hit stops arcl_run only with until_break:true, and every stop is frame-granular. "
+      "(x68k_mcp.md 6.3). A hit stops arcl_run only with until_break:true; it always stops arcl_resume. Every stop is "
+      "frame-granular; `pc` is the PC when the access happened (not always the instruction's first byte) and "
+      "`size` is always 1. "
       "Does not itself advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"action\":{\"type\":\"string\",\"enum\":[\"add\",\"remove\",\"clear\",\"list\"]},"
