@@ -56,11 +56,11 @@ pacman -S --needed mingw-w64-x86_64-toolchain mingw-w64-x86_64-SDL2 mingw-w64-x8
 4. At the repository root, configure and build:
 
 ```bash
-cmake -S windows -B windows/build -G "MinGW Makefiles"
+cmake -S windows -B windows/build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build windows/build -j
 ```
 
-The executable is written to `windows/build/arcl_windows_x68k.exe`. SDL2 and zlib are configured for static linking, so a normal build does not require separately distributing SDL2 or zlib DLLs. To rebuild from a clean CMake configuration, remove `windows/build/` and run the configure command again.
+The executable is written to `windows/build/arcl_windows_x68k.exe`. SDL2 and zlib are configured for static linking, so a normal build does not require separately distributing SDL2 or zlib DLLs. Keep `-DCMAKE_BUILD_TYPE=Release`: an unoptimized build runs at less than half of real-time speed (Release is also the default when it is omitted). File and folder names outside ASCII need Windows 10 1903 or later. To rebuild from a clean CMake configuration, remove `windows/build/` and run the configure command again.
 
 ## Run in interactive mode
 

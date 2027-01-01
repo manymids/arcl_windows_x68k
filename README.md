@@ -59,11 +59,15 @@ pacman -S --needed mingw-w64-x86_64-toolchain mingw-w64-x86_64-SDL2 mingw-w64-x8
 4. リポジトリのルートで CMake を構成・ビルドします。
 
 ```bash
-cmake -S windows -B windows/build -G "MinGW Makefiles"
+cmake -S windows -B windows/build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build windows/build -j
 ```
 
 成功すると `windows/build/arcl_windows_x68k.exe` が生成されます。SDL2 と zlib は静的リンクされる構成のため、生成された実行ファイルには通常、別途 SDL2 DLL や zlib DLL を同梱する必要はありません。
+
+`-DCMAKE_BUILD_TYPE=Release` は必ず付けてください。最適化なしのビルドは実機の半分以下の速度でしか動きません（省略時も Release になります）。
+
+ファイル名やフォルダー名に日本語を使うには Windows 10 1903 以降が必要です。
 
 ビルド設定を最初から作り直したい場合は `windows/build/` を削除してから、上記の `cmake -S` を再実行してください。
 

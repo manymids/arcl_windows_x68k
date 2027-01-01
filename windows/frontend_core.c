@@ -51,9 +51,8 @@ static double g_fps = 61.0; /* overwritten by retro_get_system_av_info() */
  * returns without executing a frame). Until that first call, C68K's
  * function-pointer table (Read_Word etc.) is still zeroed, so retro_reset()
  * -> C68k_Reset() calling through it segfaults. g_core_primed tracks whether
- * that first retro_run() has happened so px68k_frontend_reset() can force it
- * before resetting (see px68k_frontend_run_frame()/px68k_frontend_reset()
- * below). All callers hold control->lock (arcl_control.c), so plain int is
+ * that first retro_run() has happened. px68k_frontend_load() forces it, so
+ * every later call (run, reset, load state) finds an initialized machine. All callers hold control->lock (arcl_control.c), so plain int is
  * fine - no atomics needed. */
 static int g_core_primed = 0;
 
@@ -562,11 +561,16 @@ bool px68k_frontend_load(const char *content_path)
     struct retro_game_info info;
     memset(&info, 0, sizeof(info));
 
-    if (!content_path)
-        return retro_load_game(NULL);
-
     info.path = content_path;
-    return retro_load_game(&info);
+    if (!retro_load_game(content_path ? &info : NULL))
+        return false;
+
+    /* Run the core's deferred init pass now (see g_core_primed above). Left
+     * to the first arcl_run, it would wipe whatever was put into the machine
+     * before that - most visibly a state loaded by arcl_load_state as the
+     * first call of a session. It executes no guest frame. */
+    px68k_frontend_run_frame();
+    return true;
 }
 
 void px68k_frontend_run_frame(void)
@@ -602,12 +606,8 @@ void px68k_frontend_run_frame(void)
 
 void px68k_frontend_reset(void)
 {
-    /* arcl_reset can be the very first control call, before any arcl_run.
-     * Force the core's deferred first-retro_run() init pass now so
-     * retro_reset() doesn't run through C68K's still-zeroed function
-     * pointers (see g_core_primed above). This priming call takes the
-     * core's `firstcall` branch, which returns without advancing the
-     * emulated machine, so it's safe to run here unconditionally. */
+    /* px68k_frontend_load() has normally primed the core already; this
+     * only guards a reset issued without a load (see g_core_primed). */
     if (!g_core_primed)
         px68k_frontend_run_frame();
     retro_reset();
@@ -626,6 +626,21 @@ bool px68k_frontend_serialize(void *data, size_t size)
 bool px68k_frontend_unserialize(const void *data, size_t size)
 {
     return retro_unserialize(data, size);
+}
+
+void px68k_frontend_restore_frame(const uint16_t *pixels, unsigned width, unsigned height)
+{
+    static uint16_t restored[PX68K_FRAME_MAX_WIDTH * PX68K_FRAME_MAX_HEIGHT];
+    if (!pixels || !width || !height || width > PX68K_FRAME_MAX_WIDTH || height > PX68K_FRAME_MAX_HEIGHT)
+        return;
+    px68k_lock_enter(g_lock);
+    memcpy(restored, pixels, (size_t)width * height * sizeof(uint16_t));
+    g_frame.pixels = restored; /* until the next core_video_refresh() */
+    g_frame.width  = width;
+    g_frame.height = height;
+    g_frame.stride = width;
+    g_frame.valid  = 1;
+    px68k_lock_leave(g_lock);
 }
 
 px68k_frame_t px68k_frontend_get_frame(void)

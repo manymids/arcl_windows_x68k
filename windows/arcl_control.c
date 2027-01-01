@@ -19,10 +19,13 @@
 
 /* Save-state file (arcl_save_state / arcl_load_state, 12.9): an 8-byte
  * magic, a format version, the ARCL frame counter and the core's
- * retro_serialize blob. Little-endian. */
+ * retro_serialize blob. Little-endian. The picture on screen may follow
+ * (magic, width, height, packed RGB565); files without it still load. */
 #define ARCL_STATE_MAGIC "ARCLX68S"
 #define ARCL_STATE_VERSION 1u
 #define ARCL_STATE_HEADER_BYTES 32u
+#define ARCL_STATE_PICTURE_MAGIC "PICT"
+#define ARCL_STATE_PICTURE_HEADER_BYTES 12u
 
 /* arcl_rewind (L4, x68k_mcp.md 6.5/Phase4): a small fixed-depth ring of
  * full-state snapshots, auto-captured every `interval` frames by
@@ -576,6 +579,53 @@ static void write_target_fields(char *out, size_t out_size, size_t *used, const 
     free(quoted_file);
 }
 
+/* No picture yet (nothing has run) is fine: the state is saved without one. */
+static int write_state_picture(FILE *fp)
+{
+    unsigned char head[ARCL_STATE_PICTURE_HEADER_BYTES];
+    px68k_frame_t frame = px68k_frontend_get_frame();
+    size_t count = (size_t)frame.width * frame.height;
+    uint16_t *pixels;
+    int ok;
+
+    if (!frame.valid || count == 0)
+        return 1;
+    pixels = (uint16_t *)malloc(count * sizeof(*pixels));
+    if (!pixels)
+        return 0;
+    memcpy(head, ARCL_STATE_PICTURE_MAGIC, 4);
+    put_u32(head + 4, frame.width);
+    put_u32(head + 8, frame.height);
+    ok = px68k_frontend_copy_frame_rect(0, 0, frame.width, frame.height, pixels) &&
+         fwrite(head, 1, sizeof(head), fp) == sizeof(head) &&
+         fwrite(pixels, sizeof(*pixels), count, fp) == count;
+    free(pixels);
+    return ok;
+}
+
+/* The picture after the state blob; NULL when the file has none. */
+static uint16_t *read_state_picture(FILE *fp, unsigned *width, unsigned *height)
+{
+    unsigned char head[ARCL_STATE_PICTURE_HEADER_BYTES];
+    uint16_t *pixels;
+    size_t count;
+
+    if (fread(head, 1, sizeof(head), fp) != sizeof(head) || memcmp(head, ARCL_STATE_PICTURE_MAGIC, 4) != 0)
+        return NULL;
+    *width = get_u32(head + 4);
+    *height = get_u32(head + 8);
+    if (!*width || !*height || *width > PX68K_FRAME_MAX_WIDTH || *height > PX68K_FRAME_MAX_HEIGHT)
+        return NULL;
+    count = (size_t)*width * *height;
+    pixels = (uint16_t *)malloc(count * sizeof(*pixels));
+    if (pixels && fread(pixels, sizeof(*pixels), count, fp) != count)
+    {
+        free(pixels);
+        return NULL;
+    }
+    return pixels;
+}
+
 static int save_state_to_file(arcl_control_t *control, const char *request_json,
                               char *result_json, size_t result_size,
                               char *error_message, size_t error_size)
@@ -617,7 +667,8 @@ static int save_state_to_file(arcl_control_t *control, const char *request_json,
      * previous state under the same name. */
     snprintf(tmp, sizeof(tmp), "%s.tmp", file);
     fp = fopen(tmp, "wb");
-    ok = fp && fwrite(buf, 1, ARCL_STATE_HEADER_BYTES + size, fp) == ARCL_STATE_HEADER_BYTES + size;
+    ok = fp && fwrite(buf, 1, ARCL_STATE_HEADER_BYTES + size, fp) == ARCL_STATE_HEADER_BYTES + size &&
+         write_state_picture(fp);
     if (fp && fclose(fp) != 0)
         ok = 0;
     if (ok)
@@ -656,6 +707,8 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
     unsigned char header[ARCL_STATE_HEADER_BYTES];
     unsigned long long frame, size;
     unsigned char *buf;
+    uint16_t *picture;
+    unsigned picture_width = 0, picture_height = 0;
     FILE *fp;
     size_t used = 0;
 
@@ -696,6 +749,7 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
             buf ? "the save-state file is truncated" : "out of memory");
         return 0;
     }
+    picture = read_state_picture(fp, &picture_width, &picture_height);
     fclose(fp);
     pause_and_join(control);
     EnterCriticalSection(&control->lock);
@@ -703,10 +757,13 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
     {
         LeaveCriticalSection(&control->lock);
         free(buf);
+        free(picture);
         mcp_json_set_error_code(error_message, error_size, "internal", "the core refused the saved state");
         return 0;
     }
     free(buf);
+    px68k_frontend_restore_frame(picture, picture_width, picture_height);
+    free(picture);
     control->frame = frame;
     control->have_stop_break = 0;
     mcp_json_appendf(result_json, result_size, &used, "{");

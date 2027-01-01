@@ -1,9 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
-project(px68k_windows C CXX)
+project(px68k_windows C CXX RC)
 
 # Toolchain: MSYS2 + MinGW-w64 only (see ../x68k_mcp.md 1.2). Configure with
 #   cmake -S windows -B windows/build -G "MinGW Makefiles"
 # from an MSYSTEM=MINGW64 shell.
+
+# An unset build type means no optimization at all: the core then runs at
+# about a third of real-time speed.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+endif()
 
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -141,6 +147,7 @@ set(FRONTEND_SOURCES
     mutex_lock.c
     png_write.c
     wav_write.c
+    app.rc # app.manifest: UTF-8 process code page
 )
 
 add_executable(arcl_windows_x68k

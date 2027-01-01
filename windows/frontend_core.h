@@ -76,7 +76,9 @@ bool px68k_frontend_get_mount_path(char *out, size_t out_size);
 /* Wraps retro_set_environment/retro_init(). Call exactly once at startup. */
 bool px68k_frontend_init(void);
 
-/* Wraps retro_load_game() with a full content path (NULL = no content). */
+/* Wraps retro_load_game() with a full content path (NULL = no content), then
+ * runs the core's one-time init pass, so the machine is ready for a reset, a
+ * memory write or a state load before the first frame. */
 bool px68k_frontend_load(const char *content_path);
 
 /* Wraps retro_run() for exactly one frame (one quantum, per arcl_common_spec.md 4.2). */
@@ -86,6 +88,12 @@ void px68k_frontend_reset(void);
 size_t px68k_frontend_serialize_size(void);
 bool px68k_frontend_serialize(void *data, size_t size);
 bool px68k_frontend_unserialize(const void *data, size_t size);
+
+/* The core's state holds no picture. This puts back the one stored next to
+ * it, so a screenshot works before the next frame runs. Packed RGB565. */
+#define PX68K_FRAME_MAX_WIDTH 800
+#define PX68K_FRAME_MAX_HEIGHT 600
+void px68k_frontend_restore_frame(const uint16_t *pixels, unsigned width, unsigned height);
 
 /* Snapshot of the framebuffer as of the most recent run_frame() call.
  * `pixels` is a pointer into the core's own internal buffer, not a copy -
