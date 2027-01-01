@@ -15,6 +15,7 @@
 #include "mutex_lock.h"
 
 #include "libretro.h"
+#include "arcl_direct_keys.h" /* px68k_set_direct_keys, PX68K_DIRECT_KEY */
 #include "prop.h" /* for Config.NoWaitMode, see px68k_frontend_init() */
 #include "px68k_frontend_cpu.h"
 #include "x68k/x68kmemory.h"
@@ -28,7 +29,8 @@
 #include <SDL.h>
 
 #define PX68K_PATH_MAX 1024
-#define PX68K_KEY_COUNT 512 /* the core only polls indices 0..319; sized generously */
+#define PX68K_KEY_COUNT 512 /* the core polls 0..319 and the direct-key ids PX68K_DIRECT_KEY(code) below 512 */
+typedef char px68k_direct_keys_fit[(PX68K_DIRECT_KEY(0x7f) < PX68K_KEY_COUNT) ? 1 : -1];
 
 static char g_system_dir[PX68K_PATH_MAX];
 static char g_save_dir[PX68K_PATH_MAX];
@@ -542,6 +544,9 @@ bool px68k_frontend_init(void)
     retro_set_input_state(core_input_state);
 
     retro_init();
+    /* Lets arcl_key reach the X68000 keys that have no libretro key
+     * (XF1-XF5, KANA, ... - px68k-libretro/libretro/arcl_direct_keys.h). */
+    px68k_set_direct_keys(1);
 
     {
         struct retro_system_av_info avi;

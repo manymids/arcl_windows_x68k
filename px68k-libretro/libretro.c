@@ -20,6 +20,7 @@
 #include "libretro/windraw.h"
 #include "libretro/joystick.h"
 #include "libretro/keyboard.h"
+#include "libretro/arcl_direct_keys.h"
 #include "libretro/prop.h"
 #include "libretro/status.h"
 #include "libretro/timer.h"
@@ -3201,6 +3202,21 @@ static const LRKCNV KeyTable[] = {
    { RETROK_RALT,          0x73 }, /* OPT.2 */
 };
 
+/* Direct X68000 key codes (libretro/arcl_direct_keys.h): keys with no
+ * libretro key of their own, polled only when a frontend turns the path on. */
+static const uint8_t DirectKeyCodes[] = {
+   PX68K_X68K_KEY_KP_COMMA, PX68K_X68K_KEY_TOUROKU,
+   PX68K_X68K_KEY_XF1, PX68K_X68K_KEY_XF2, PX68K_X68K_KEY_XF3, PX68K_X68K_KEY_XF4, PX68K_X68K_KEY_XF5,
+   PX68K_X68K_KEY_KANA, PX68K_X68K_KEY_ROMAJI, PX68K_X68K_KEY_CODE,
+   PX68K_X68K_KEY_HIRAGANA, PX68K_X68K_KEY_ZENKAKU, PX68K_X68K_KEY_COPY,
+};
+static int direct_keys_enabled = 0;
+
+void px68k_set_direct_keys(int enabled)
+{
+   direct_keys_enabled = enabled ? 1 : 0;
+}
+
 static void handle_retrok(void)
 {
    int i;
@@ -3267,6 +3283,13 @@ static void handle_retrok(void)
          KEYP(KeyTable[i].lrkey, KeyTable[i].keycode);
    }
    
+   /* Direct key codes: independent of COMPOSE, always the code itself. */
+   if (direct_keys_enabled)
+   {
+      for (i = 0; i < NELEMENTS(DirectKeyCodes); i++)
+         KEYP(PX68K_DIRECT_KEY(DirectKeyCodes[i]), DirectKeyCodes[i]);
+   }
+
    /* only process kb_to_joypad map when its not zero, else button is used as
     * joypad select mode */
    if (Config.joy1_select_mapping)
@@ -3843,6 +3866,15 @@ void retro_run(void)
       Core_Key_State[i] = input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, i) ? 0x80: 0;
 
    Core_Key_State[RETROK_XFX] = 0;
+
+   if (direct_keys_enabled)
+   {
+      for (i = 0; i < NELEMENTS(DirectKeyCodes); i++)
+      {
+         unsigned id = PX68K_DIRECT_KEY(DirectKeyCodes[i]);
+         Core_Key_State[id] = input_state_cb(0, RETRO_DEVICE_KEYBOARD, 0, id) ? 0x80 : 0;
+      }
+   }
 
    /* Joypad Key for Menu */
    if (input_state_cb(0, RETRO_DEVICE_JOYPAD,0, RETRO_DEVICE_ID_JOYPAD_L2))

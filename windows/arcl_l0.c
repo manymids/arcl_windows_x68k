@@ -17,6 +17,7 @@
 
 #include <math.h>
 
+#include "arcl_direct_keys.h" /* PX68K_DIRECT_KEY, X68000 keys with no libretro key */
 #include "arcl_paths.h"
 #include "base64.h"
 #include "frontend_core.h"
@@ -62,7 +63,9 @@ struct arcl_l0 {
  * the names replies use (arcl_input_state's `keys`); the others are aliases
  * of the canonical entry with the same code. Codes are RETROK_* values the
  * core's handle_retrok() (px68k-libretro/libretro.c, KeyTable) turns into
- * X68000 scancodes - a name is only listed if that table reaches it. */
+ * X68000 scancodes - a name is only listed if that table reaches it - or
+ * PX68K_DIRECT_KEY(x68k code) for the keys that have no libretro key: the
+ * core sends that X68000 code itself (libretro/arcl_direct_keys.h). */
 typedef struct {
     const char *name;
     unsigned code;
@@ -112,9 +115,20 @@ static const key_entry_t KEY_TABLE[] = {
     { "kp_enter", RETROK_KP_ENTER, 1, 0 }, { "kp_plus", RETROK_KP_PLUS, 1, 0 }, { "kp_minus", RETROK_KP_MINUS, 1, 0 },
     { "kp_multiply", RETROK_KP_MULTIPLY, 1, 0 }, { "kp_divide", RETROK_KP_DIVIDE, 1, 0 },
     { "kp_equals", RETROK_KP_EQUALS, 1, 0 },
-    /* Refused: the core reacts to them itself. */
+    /* X68000-only keys with no libretro key: sent as the X68000 code itself. */
+    { "xf1", PX68K_DIRECT_KEY(PX68K_X68K_KEY_XF1), 1, 0 }, { "xf2", PX68K_DIRECT_KEY(PX68K_X68K_KEY_XF2), 1, 0 },
+    { "xf3", PX68K_DIRECT_KEY(PX68K_X68K_KEY_XF3), 1, 0 }, { "xf4", PX68K_DIRECT_KEY(PX68K_X68K_KEY_XF4), 1, 0 },
+    { "xf5", PX68K_DIRECT_KEY(PX68K_X68K_KEY_XF5), 1, 0 },
+    { "kana", PX68K_DIRECT_KEY(PX68K_X68K_KEY_KANA), 1, 0 },
+    { "romaji", PX68K_DIRECT_KEY(PX68K_X68K_KEY_ROMAJI), 1, 0 },
+    { "code", PX68K_DIRECT_KEY(PX68K_X68K_KEY_CODE), 1, 0 },
+    { "hiragana", PX68K_DIRECT_KEY(PX68K_X68K_KEY_HIRAGANA), 1, 0 },
+    { "zenkaku", PX68K_DIRECT_KEY(PX68K_X68K_KEY_ZENKAKU), 1, 0 },
+    { "copy", PX68K_DIRECT_KEY(PX68K_X68K_KEY_COPY), 1, 0 },
+    { "touroku", PX68K_DIRECT_KEY(PX68K_X68K_KEY_TOUROKU), 1, 0 },
+    { "kp_comma", PX68K_DIRECT_KEY(PX68K_X68K_KEY_KP_COMMA), 1, 0 },
+    /* Refused: the core reacts to it itself. */
     { "f12", RETROK_F12, 1, 1 },             /* opens the built-in menu (WinUI_Menu) */
-    { "touroku", RETROK_SCROLLOCK, 1, 1 },   /* toggles MIDI output */
     /* Aliases. */
     { "enter", RETROK_RETURN, 0, 0 }, { "esc", RETROK_ESCAPE, 0, 0 }, { "bs", RETROK_BACKSPACE, 0, 0 },
     { "ins", RETROK_INSERT, 0, 0 }, { "del", RETROK_DELETE, 0, 0 },
@@ -127,7 +141,7 @@ static const key_entry_t KEY_TABLE[] = {
     { "print", RETROK_PRINT, 0, 0 }, { "pause", RETROK_BREAK, 0, 0 },
     { "alt", RETROK_LALT, 0, 0 }, { "lalt", RETROK_LALT, 0, 0 }, { "ralt", RETROK_RALT, 0, 0 },
     { "opt.1", RETROK_LALT, 0, 0 }, { "opt.2", RETROK_RALT, 0, 0 },
-    { "scrolllock", RETROK_SCROLLOCK, 0, 1 },
+    { "scrolllock", PX68K_DIRECT_KEY(PX68K_X68K_KEY_TOUROKU), 0, 0 },
 };
 
 typedef struct {
@@ -525,7 +539,7 @@ static int handle_key(arcl_l0_t *l0, const char *request_json,
     {
         mcp_json_set_error_code(error_message, error_size, "unsupported",
                      "this key is refused by arcl_key: the core reacts to it itself "
-                     "(F12 opens the built-in menu, touroku/ScrollLock toggles MIDI); see x68k_mcp.md 6.1");
+                     "(F12 opens the core's built-in menu)");
         return 0;
     }
 

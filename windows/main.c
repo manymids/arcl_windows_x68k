@@ -118,8 +118,8 @@ static const mcp_tool_definition_t g_l0_tools[] = {
       "name. Common names: a-z 0-9 return(enter) space escape(esc) backspace(bs) tab shift ctrl up down left right "
       "home insert(ins) delete(del) f1-f10 minus caret(equal) comma period slash semicolon colon at leftbracket "
       "rightbracket backslash underscore. X68000 keys: rollup rolldown undo help clr capslock kigou break opt1 "
-      "opt2 kp0-kp9 kp_period kp_enter kp_plus kp_minus kp_multiply kp_divide kp_equals. Not reachable on this "
-      "core: xf1-xf5 kana romaji code hiragana zenkaku copy; f12 (core menu) and touroku (MIDI toggle) are refused.",
+      "opt2 kp0-kp9 kp_period kp_enter kp_plus kp_minus kp_multiply kp_divide kp_equals kp_comma xf1-xf5 kana "
+      "romaji code hiragana zenkaku copy touroku(scrolllock). f12 (core menu) is refused.",
       "{\"type\":\"object\",\"properties\":{"
       "\"key\":{\"type\":\"string\"},\"action\":{\"type\":\"string\",\"enum\":[\"press\",\"release\",\"tap\"]},"
       "\"frames\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3600}},"
