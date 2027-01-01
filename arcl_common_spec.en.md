@@ -469,12 +469,14 @@ Every tool reply, error replies included, `arcl_*` and `{machine}_*` alike, carr
 - `stop_reason`: `"frames"` `"text_match"` `"breakpoint"` `"step"` `"stopped"` (power off, window closed, anything not asked for).
 - `until_break` works **only when given** (default false). When false, a breakpoint or watchpoint hit must not stop the run (recording the hit is fine).
 - `text_match` looks only at text that appears **after** the call. Text already on screen does not match.
+- A breakpoint or watchpoint hit during free running (`arcl_resume`) stops the machine like a debugger (`state` becomes `"paused"`); `arcl_status` and `arcl_pause` then carry `break` (same shape as 12.10).
 
 ### 12.4 Numbers and addresses
 
 - Input: a JSON integer, or a hex string that carries a `0x`/`0X`/`$` prefix or an `h`/`H` suffix. **A string with neither is `bad_argument`** (read neither as decimal nor as hex). `#` may be accepted as an MSX-style alias.
 - Output: `"0x"` + lower-case hex (e.g. `"0x00ff0100"`), usable as input as is.
 - Byte strings: the field is `data` for both reading and writing, lower-case hex without spaces.
+- Register values follow the address rules: output `"0x"` + lower-case hex strings, input integers or hex strings (values of `arcl_registers`, `arcl_write_registers`, `arcl_stack`).
 
 ### 12.5 Input
 
@@ -518,6 +520,7 @@ Every tool reply, error replies included, `arcl_*` and `{machine}_*` alike, carr
 
 - `arcl_breakpoint`: `action` (`add`/`remove`/`clear`/`list`), `type` (`exec`/`read`/`write`/`access`), `address`, `length`. `add` returns `id` (int); `remove` takes `id`; `list` returns `breakpoints`.
 - On `stop_reason: "breakpoint"`, `break` holds `id` `type` `pc` (PC of the instruction that hit) `address` `size` `value` `is_write` and a one-sentence `description` (e.g. `"write of 0x5a (1 byte) to 0x00c000 by the instruction at 0x004032"`).
+- How precise a hit is (PC of the instruction's start or of the access, accesses that may be missed) may differ per core; each implementation documents its limits in its README.
 - A core that cannot stop per instruction leaves `arcl_step` out of the list (or says in its description that it returns `unsupported`).
 
 ### 12.11 `arcl_status` and initialize

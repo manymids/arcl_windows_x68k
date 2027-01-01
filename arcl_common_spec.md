@@ -724,6 +724,7 @@ v0.5 までは「動詞と主要引数」だけを共通にしていた。複数
 - `stop_reason` の値: `"frames"` `"text_match"` `"breakpoint"` `"step"` `"stopped"`（電源断・ウィンドウを閉じた等、要求以外の理由）。
 - `until_break` は**指定したときだけ**効く（既定 false）。false のとき、ブレークポイント・watchpoint の命中で止めてはならない（命中を記録するのはよい）。
 - `text_match` は**呼び出し後に現れた**文字列を対象にする。呼ぶ前から画面にある文字列には当たらない。
+- 自由実行（`arcl_resume`）中にブレークポイント・watchpoint に当たったら、デバッガと同じく止める（`state` は `"paused"`）。そのとき `arcl_status` と `arcl_pause` の応答に `break`（12.10 と同じ形）を入れる。
 
 ### 12.4 数と番地
 
@@ -732,6 +733,7 @@ v0.5 までは「動詞と主要引数」だけを共通にしていた。複数
 | 入力 | JSON の整数、または 16 進文字列。16 進文字列は `0x` / `0X` / `$` 接頭辞か、`h` / `H` 接尾辞を必ず持つ。**接頭辞・接尾辞の無い文字列は `bad_argument`**（10 進とも 16 進とも読まない）。`#` は MSX 由来の別記法として受けてよい |
 | 出力 | `"0x"` + 小文字 16 進の文字列（例 `"0x00ff0100"`）。そのまま入力に戻せる |
 | バイト列 | 欄名は読み書きとも `data`。小文字 16 進文字列（空白なし） |
+| レジスタ値 | 番地と同じ。出力は `"0x"` + 小文字 16 進の文字列、入力は整数か 16 進文字列（`arcl_registers` / `arcl_write_registers` / `arcl_stack` の値） |
 
 ### 12.5 入力
 
@@ -777,6 +779,7 @@ v0.5 までは「動詞と主要引数」だけを共通にしていた。複数
 
 - `arcl_breakpoint`: `action`（`add`/`remove`/`clear`/`list`）、`type`（`exec`/`read`/`write`/`access`）、`address`、`length`。`add` は `id`（int）を返し、`remove` は `id` で受ける。`list` は `breakpoints` 配列。
 - `stop_reason: "breakpoint"` の応答の `break`: `id` `type` `pc`（命中した命令の PC）`address` `size` `value` `is_write` と、何が起きたかの一文 `description`（例: `"write of 0x5a (1 byte) to 0x00c000 by the instruction at 0x004032"`）。
+- 命中位置の精度（命令の先頭の PC か、アクセス時の PC か、見逃すアクセスがあるか）はコアによって違ってよい。各実装の README に制限を書く。
 - `arcl_step` は命令単位で止められないコアでは一覧に出さない（出す場合は `unsupported` を返す旨を説明文に書く）。
 
 ### 12.11 `arcl_status` と initialize
