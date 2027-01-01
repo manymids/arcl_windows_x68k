@@ -43,6 +43,20 @@ extern "C" {
 /* Turns the direct path on (non-zero) or off. Off by default. */
 void px68k_set_direct_keys(int enabled);
 
+/* The input as the core saw it in its last frame. retro_serialize() does not
+ * hold it, and the core sends the guest what differs from it: a frontend that
+ * loads a state puts back the one it took when the state was saved, or the
+ * guest gets presses and releases that never happened. */
+#define PX68K_CORE_KEY_COUNT 512
+typedef struct
+{
+   unsigned char keys[PX68K_CORE_KEY_COUNT];
+   unsigned char mouse_left, mouse_right;
+   int mouse_dx, mouse_dy, mouse_buttons; /* not read by the guest yet */
+} px68k_core_input_t;
+void px68k_get_core_input(px68k_core_input_t *input);
+void px68k_set_core_input(const px68k_core_input_t *input);
+
 #ifdef __cplusplus
 }
 #endif

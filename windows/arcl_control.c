@@ -20,12 +20,17 @@
 /* Save-state file (arcl_save_state / arcl_load_state, 12.9): an 8-byte
  * magic, a format version, the ARCL frame counter and the core's
  * retro_serialize blob. Little-endian. The picture on screen may follow
- * (magic, width, height, packed RGB565); files without it still load. */
+ * (magic, width, height, packed RGB565), and then the input that was held
+ * (magic, key count, the keys, the two joypads, the mouse, and the same as
+ * the core saw it last: px68k_core_input_t); files without
+ * them still load. */
 #define ARCL_STATE_MAGIC "ARCLX68S"
 #define ARCL_STATE_VERSION 1u
 #define ARCL_STATE_HEADER_BYTES 32u
 #define ARCL_STATE_PICTURE_MAGIC "PICT"
 #define ARCL_STATE_PICTURE_HEADER_BYTES 12u
+#define ARCL_STATE_HELD_MAGIC "HELD"
+#define ARCL_STATE_HELD_BYTES (8u + PX68K_HELD_KEY_COUNT + 32u + 2u + 8u + PX68K_CORE_KEY_COUNT + 2u + 12u)
 
 /* arcl_rewind (L4, x68k_mcp.md 6.5/Phase4): a small fixed-depth ring of
  * full-state snapshots, auto-captured every `interval` frames by
@@ -37,6 +42,7 @@ typedef struct {
     unsigned char *data;
     size_t size;
     unsigned long long frame;
+    px68k_held_input_t held;
 } arcl_rewind_slot_t;
 
 struct arcl_control {
@@ -168,6 +174,7 @@ static void advance_frame(arcl_control_t *control)
             if (slot->size == size && px68k_frontend_serialize(slot->data, slot->size))
             {
                 slot->frame = control->frame;
+                px68k_frontend_get_held(&slot->held);
                 control->rewind_next = (control->rewind_next + 1) % ARCL_REWIND_MAX_DEPTH;
                 if (control->rewind_count < ARCL_REWIND_MAX_DEPTH)
                     control->rewind_count++;
@@ -382,6 +389,7 @@ int arcl_control_rewind_call(arcl_control_t *control, const char *request_json,
             mcp_json_set_error_code(error_message, error_size, "internal", "core failed to restore rewind snapshot");
             return 0;
         }
+        px68k_frontend_set_held(&control->rewind_ring[idx].held);
         control->frame = control->rewind_ring[idx].frame;
         control->have_stop_break = 0;
         /* Restoring to an older point invalidates anything captured after
@@ -626,6 +634,62 @@ static uint16_t *read_state_picture(FILE *fp, unsigned *width, unsigned *height)
     return pixels;
 }
 
+static int write_state_held(FILE *fp)
+{
+    unsigned char out[ARCL_STATE_HELD_BYTES];
+    unsigned char *at = out + 8;
+    px68k_held_input_t held;
+
+    px68k_frontend_get_held(&held);
+    memcpy(out, ARCL_STATE_HELD_MAGIC, 4);
+    put_u32(out + 4, PX68K_HELD_KEY_COUNT);
+    memcpy(at, held.keys, sizeof(held.keys));
+    at += sizeof(held.keys);
+    memcpy(at, held.joypad, sizeof(held.joypad));
+    at += sizeof(held.joypad);
+    *at++ = held.mouse_left;
+    *at++ = held.mouse_right;
+    put_u32(at, (unsigned)held.pending_dx);
+    put_u32(at + 4, (unsigned)held.pending_dy);
+    at += 8;
+    memcpy(at, held.core.keys, sizeof(held.core.keys));
+    at += sizeof(held.core.keys);
+    *at++ = held.core.mouse_left;
+    *at++ = held.core.mouse_right;
+    put_u32(at, (unsigned)held.core.mouse_dx);
+    put_u32(at + 4, (unsigned)held.core.mouse_dy);
+    put_u32(at + 8, (unsigned)held.core.mouse_buttons);
+    return fwrite(out, 1, sizeof(out), fp) == sizeof(out);
+}
+
+/* The held input at the file's position; 0 when the file has none. */
+static int read_state_held(FILE *fp, px68k_held_input_t *held)
+{
+    unsigned char in[ARCL_STATE_HELD_BYTES];
+    const unsigned char *at = in + 8;
+
+    if (fread(in, 1, sizeof(in), fp) != sizeof(in) || memcmp(in, ARCL_STATE_HELD_MAGIC, 4) != 0 ||
+        get_u32(in + 4) != PX68K_HELD_KEY_COUNT)
+        return 0;
+    memcpy(held->keys, at, sizeof(held->keys));
+    at += sizeof(held->keys);
+    memcpy(held->joypad, at, sizeof(held->joypad));
+    at += sizeof(held->joypad);
+    held->mouse_left = *at++;
+    held->mouse_right = *at++;
+    held->pending_dx = (int32_t)get_u32(at);
+    held->pending_dy = (int32_t)get_u32(at + 4);
+    at += 8;
+    memcpy(held->core.keys, at, sizeof(held->core.keys));
+    at += sizeof(held->core.keys);
+    held->core.mouse_left = *at++;
+    held->core.mouse_right = *at++;
+    held->core.mouse_dx = (int32_t)get_u32(at);
+    held->core.mouse_dy = (int32_t)get_u32(at + 4);
+    held->core.mouse_buttons = (int32_t)get_u32(at + 8);
+    return 1;
+}
+
 static int save_state_to_file(arcl_control_t *control, const char *request_json,
                               char *result_json, size_t result_size,
                               char *error_message, size_t error_size)
@@ -668,7 +732,7 @@ static int save_state_to_file(arcl_control_t *control, const char *request_json,
     snprintf(tmp, sizeof(tmp), "%s.tmp", file);
     fp = fopen(tmp, "wb");
     ok = fp && fwrite(buf, 1, ARCL_STATE_HEADER_BYTES + size, fp) == ARCL_STATE_HEADER_BYTES + size &&
-         write_state_picture(fp);
+         write_state_picture(fp) && write_state_held(fp);
     if (fp && fclose(fp) != 0)
         ok = 0;
     if (ok)
@@ -709,6 +773,8 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
     unsigned char *buf;
     uint16_t *picture;
     unsigned picture_width = 0, picture_height = 0;
+    px68k_held_input_t held;
+    int have_held;
     FILE *fp;
     size_t used = 0;
 
@@ -750,6 +816,8 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
         return 0;
     }
     picture = read_state_picture(fp, &picture_width, &picture_height);
+    have_held = (picture || fseek(fp, (long)(ARCL_STATE_HEADER_BYTES + size), SEEK_SET) == 0) &&
+                read_state_held(fp, &held);
     fclose(fp);
     pause_and_join(control);
     EnterCriticalSection(&control->lock);
@@ -763,6 +831,8 @@ static int load_state_from_file(arcl_control_t *control, const char *request_jso
     }
     free(buf);
     px68k_frontend_restore_frame(picture, picture_width, picture_height);
+    if (have_held)
+        px68k_frontend_set_held(&held);
     free(picture);
     control->frame = frame;
     control->have_stop_break = 0;
@@ -855,7 +925,8 @@ static int handle_run(arcl_control_t *control, const char *request_json,
         frames = 1;
     if (frames < 1 || frames > ARCL_MAX_RUN_FRAMES)
     {
-        mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 36000");
+        mcp_json_set_error_code(error_message, error_size, frames < 1 ? "bad_argument" : "limit_exceeded",
+            "frames must be between 1 and 36000");
         return 0;
     }
     if (have_match && !(control->info.layers & MCP_LAYER_L1))

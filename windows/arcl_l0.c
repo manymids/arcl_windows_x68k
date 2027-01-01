@@ -350,11 +350,18 @@ static int handle_screenshot(arcl_l0_t *l0, const char *request_json,
     int have_h = mcp_json_get_long_any(request_json, "h", &h);
     int have_scale = mcp_json_get_long_any(request_json, "scale", &scale);
     int have_grid = mcp_json_get_long_any(request_json, "grid", &grid);
+    int grid_on = 0;
     char requested_path[1024];
     char path[1100];
     int have_path = mcp_json_get_string_any(request_json, "path", requested_path, sizeof(requested_path));
     int want_inline = 1;
     mcp_json_get_bool_any(request_json, "inline", &want_inline);
+    /* true is a line every 8 dots, false none. */
+    if (!have_grid && mcp_json_get_bool_any(request_json, "grid", &grid_on))
+    {
+        have_grid = 1;
+        grid = grid_on ? 8 : 0;
+    }
 
     if (!frame.valid)
     {
@@ -556,7 +563,8 @@ static int handle_key(arcl_l0_t *l0, const char *request_json,
     {
         if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
         {
-            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
+            mcp_json_set_error_code(error_message, error_size, frames > PX68K_MAX_TAP_FRAMES ? "limit_exceeded" : "bad_argument",
+            "frames must be between 1 and 3600");
             return 0;
         }
         /* 12.5: held for exactly `frames` frames, released without an extra
@@ -601,7 +609,8 @@ static int handle_type(arcl_l0_t *l0, const char *request_json,
     }
     if (!optional_long(request_json, "frames", &hold_frames) || hold_frames < 1 || hold_frames > PX68K_MAX_TAP_FRAMES)
     {
-        mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
+        mcp_json_set_error_code(error_message, error_size, hold_frames > PX68K_MAX_TAP_FRAMES ? "limit_exceeded" : "bad_argument",
+        "frames must be between 1 and 3600");
         return 0;
     }
     len = strlen(text);
@@ -708,7 +717,8 @@ static int handle_mouse(arcl_l0_t *l0, const char *request_json,
         {
             if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
             {
-                mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
+                mcp_json_set_error_code(error_message, error_size, frames > PX68K_MAX_TAP_FRAMES ? "limit_exceeded" : "bad_argument",
+                "frames must be between 1 and 3600");
                 return 0;
             }
             set_mouse_button(button, 1);
@@ -773,7 +783,8 @@ static int handle_joypad(arcl_l0_t *l0, const char *request_json,
     {
         if (!optional_long(request_json, "frames", &frames) || frames < 1 || frames > PX68K_MAX_TAP_FRAMES)
         {
-            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3600");
+            mcp_json_set_error_code(error_message, error_size, frames > PX68K_MAX_TAP_FRAMES ? "limit_exceeded" : "bad_argument",
+            "frames must be between 1 and 3600");
             return 0;
         }
         px68k_frontend_set_joypad((unsigned)port, entry->id, 1);
@@ -1204,7 +1215,8 @@ static int handle_audio_record(arcl_l0_t *l0, const char *request_json,
         audio_stats_t st;
         if (!mcp_json_get_long_any(request_json, "frames", &frames) || frames < 1 || frames > PX68K_AUDIO_MAX_FRAMES)
         {
-            mcp_json_set_error_code(error_message, error_size, "bad_argument", "frames must be between 1 and 3300 (60 seconds of audio)");
+            mcp_json_set_error_code(error_message, error_size, frames > PX68K_AUDIO_MAX_FRAMES ? "limit_exceeded" : "bad_argument",
+            "frames must be between 1 and 3300 (60 seconds of audio)");
             return 0;
         }
         px68k_frontend_audio_capture_start();

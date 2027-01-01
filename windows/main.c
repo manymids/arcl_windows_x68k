@@ -107,13 +107,13 @@ static const mcp_tool_definition_t g_l0_tools[] = {
       "Common (arcl) L0 Observation. The current frame as an MCP image block (PNG), optionally cropped to "
       "x/y/w/h (all four or none) and scaled by an integer factor (nearest neighbour, no invented colors). A "
       "256x256 screen with a 16x16 sprite cannot be judged at 1x: crop and scale first. grid draws magenta lines "
-      "every N source dots (needs scale>=2). Output is capped at 480000 pixels. inline:false leaves the image "
+      "every `grid` source dots (true = 8; needs scale>=2). Output is capped at 480000 pixels. inline:false leaves the image "
       "out; path also writes the PNG (inside an --arcl-allow-root folder). Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{"
       "\"x\":{\"type\":\"integer\",\"minimum\":0},\"y\":{\"type\":\"integer\",\"minimum\":0},"
       "\"w\":{\"type\":\"integer\",\"minimum\":1},\"h\":{\"type\":\"integer\",\"minimum\":1},"
       "\"scale\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":16},"
-      "\"grid\":{\"type\":\"integer\",\"minimum\":0},"
+      "\"grid\":{\"type\":[\"integer\",\"boolean\"],\"minimum\":0},"
       "\"path\":{\"type\":\"string\"},\"inline\":{\"type\":\"boolean\"}},\"additionalProperties\":false}",
       MCP_LAYER_L0 },
     { "arcl_key",
@@ -348,7 +348,7 @@ static const mcp_tool_definition_t g_l3_tools[] = {
       "has no readback API - x68k_mcp.md 6.4): LFO (freq/pmd_amd/waveform/ct1/ct2), noise, timers A/B, CSM, "
       "and per-channel (key_on_mask/rl/fb/connect/kc_octave/kc_note/kf/pms/ams) with 4 operators each "
       "(dt1/mul/tl/ks/ar/ams_en/d1r/dt2/d2r/d1l/rr). CAVEAT: this shadow is project state, not part of the "
-      "core's save state - it reads back all-zero immediately after arcl_load_state/arcl_snapshot restore "
+      "core's save state - it reads back all-zero immediately after arcl_load_state/arcl_snapshot load "
       "until the guest writes to OPM again. Does not advance the machine.",
       "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}",
       MCP_LAYER_L3 }
@@ -370,12 +370,14 @@ static const mcp_tool_definition_t g_l4_tools[] = {
     { "arcl_snapshot",
       "Common (arcl) L4 Control. Named, in-memory snapshots (up to 32) of the full core state via "
       "retro_serialize/retro_unserialize - separate from Control's numbered arcl_save_state/arcl_load_state "
-      "slots. create/restore/delete take `name` (`snapshot_name` is the deprecated old name); list takes none. "
+      "slots. save/load/delete take `name` (aliases: `slot`, and the deprecated `snapshot_name`); list takes none. "
+      "create and restore are aliases of save and load. A loaded snapshot also holds the input that was held then. "
       "Every response reports total_bytes (arcl_common_spec.md 6.5: state size x depth is the real constraint). "
-      "create/restore briefly pause the machine if it was running, for a consistent snapshot; both leave it paused.",
+      "save/load briefly pause the machine if it was running, for a consistent snapshot; both leave it paused.",
       "{\"type\":\"object\",\"properties\":{"
-      "\"action\":{\"type\":\"string\",\"enum\":[\"create\",\"restore\",\"delete\",\"list\"]},"
+      "\"action\":{\"type\":\"string\",\"enum\":[\"save\",\"load\",\"delete\",\"list\",\"create\",\"restore\"]},"
       "\"name\":{\"type\":\"string\",\"maxLength\":63},"
+      "\"slot\":{\"type\":\"string\",\"maxLength\":63,\"description\":\"alias of name\"},"
       "\"snapshot_name\":{\"type\":\"string\",\"maxLength\":63,\"description\":\"deprecated alias of name\"}},"
       "\"required\":[\"action\"],\"additionalProperties\":false}",
       MCP_LAYER_L4 },

@@ -72,6 +72,24 @@ void Mouse_Event(int param, float dx, float dy)
 
 
 /*
+ *	Movement and buttons that the guest has not read yet
+ */
+void Mouse_GetWaiting(int *dx, int *dy, int *buttons)
+{
+	*dx      = (int)MouseDX;
+	*dy      = (int)MouseDY;
+	*buttons = MouseStat;
+}
+
+void Mouse_SetWaiting(int dx, int dy, int buttons)
+{
+	MouseDX   = (float)dx;
+	MouseDY   = (float)dy;
+	MouseStat = (uint8_t)buttons;
+}
+
+
+/*
  *	Mouse Data send to SCC
  */
 void Mouse_SetData(void)

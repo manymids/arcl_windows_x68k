@@ -27,6 +27,7 @@ typedef struct {
     unsigned char *data;
     size_t size;
     unsigned long long frame;
+    px68k_held_input_t held;
 } snapshot_slot_t;
 
 struct arcl_l4 {
@@ -63,7 +64,7 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
 
     if (!mcp_json_get_string_any(request_json, "action", action, sizeof(action)))
     {
-        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (create/restore/delete/list)");
+        mcp_json_set_error(error_message, error_size, "missing required string field 'action' (save/load/delete/list)");
         return 0;
     }
 
@@ -89,15 +90,17 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         return 1;
     }
 
-    /* `name` (spec 7.3); `snapshot_name` is the deprecated old name. */
+    /* `name`; `slot` and `snapshot_name` (the deprecated old name) are aliases,
+     * as `create` and `restore` are of save and load. */
     if (!mcp_json_get_string_any(request_json, "name", name, sizeof(name)) &&
+        !mcp_json_get_string_any(request_json, "slot", name, sizeof(name)) &&
         !mcp_json_get_string_any(request_json, "snapshot_name", name, sizeof(name)))
     {
         mcp_json_set_error_code(error_message, error_size, "bad_argument", "missing required string field 'name' (at most 63 bytes)");
         return 0;
     }
 
-    if (strcmp(action, "create") == 0)
+    if (strcmp(action, "save") == 0 || strcmp(action, "create") == 0)
     {
         snapshot_slot_t *s = find_slot(l4, name);
         size_t size;
@@ -131,6 +134,7 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         }
         arcl_control_get_status(l4->control, &frame, &running);
         s->frame = frame;
+        px68k_frontend_get_held(&s->held);
         strncpy(s->name, name, sizeof(s->name) - 1);
         s->name[sizeof(s->name) - 1] = '\0';
         s->in_use = 1;
@@ -144,14 +148,14 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
             char quoted_name[ARCL_SNAPSHOT_NAME_MAX + 8];
             mcp_json_write_quoted(s->name, quoted_name, sizeof(quoted_name));
             used = (size_t)snprintf(result_json, result_size,
-                                     "{\"action\":\"create\",\"name\":%s,\"bytes\":%zu,\"total_bytes\":%zu",
-                                     quoted_name, s->size, total_bytes(l4));
+                                     "{\"action\":\"%s\",\"name\":%s,\"bytes\":%zu,\"total_bytes\":%zu",
+                                     action, quoted_name, s->size, total_bytes(l4));
         }
         arcl_control_append_status(l4->control, result_json, result_size, used, -1);
         return 1;
     }
 
-    if (strcmp(action, "restore") == 0)
+    if (strcmp(action, "load") == 0 || strcmp(action, "restore") == 0)
     {
         snapshot_slot_t *s = find_slot(l4, name);
         char quoted_name[ARCL_SNAPSHOT_NAME_MAX + 8];
@@ -166,9 +170,10 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
             mcp_json_set_error_code(error_message, error_size, "internal", "core failed to restore state (incompatible snapshot?)");
             return 0;
         }
+        px68k_frontend_set_held(&s->held);
         arcl_control_set_frame(l4->control, s->frame);
         mcp_json_write_quoted(s->name, quoted_name, sizeof(quoted_name));
-        used = (size_t)snprintf(result_json, result_size, "{\"action\":\"restore\",\"name\":%s", quoted_name);
+        used = (size_t)snprintf(result_json, result_size, "{\"action\":\"%s\",\"name\":%s", action, quoted_name);
         arcl_control_append_status(l4->control, result_json, result_size, used, -1);
         return 1;
     }
@@ -191,7 +196,7 @@ static int handle_snapshot(arcl_l4_t *l4, const char *request_json,
         return 1;
     }
 
-    mcp_json_set_error(error_message, error_size, "action must be create, restore, delete, or list");
+    mcp_json_set_error(error_message, error_size, "action must be save, load, delete, or list (create and restore are aliases of save and load)");
     return 0;
 }
 

@@ -484,6 +484,35 @@ void px68k_frontend_clear_input(void)
     px68k_lock_leave(g_lock);
 }
 
+typedef char px68k_held_fits[PX68K_KEY_COUNT <= PX68K_HELD_KEY_COUNT ? 1 : -1];
+
+void px68k_frontend_get_held(px68k_held_input_t *held)
+{
+    memset(held, 0, sizeof(*held));
+    px68k_lock_enter(g_lock);
+    memcpy(held->keys, g_keys, sizeof(g_keys));
+    memcpy(held->joypad, g_joypad, sizeof(g_joypad));
+    held->mouse_left = (uint8_t)g_mouse_left;
+    held->mouse_right = (uint8_t)g_mouse_right;
+    held->pending_dx = g_mouse_pending_dx;
+    held->pending_dy = g_mouse_pending_dy;
+    px68k_get_core_input(&held->core);
+    px68k_lock_leave(g_lock);
+}
+
+void px68k_frontend_set_held(const px68k_held_input_t *held)
+{
+    px68k_lock_enter(g_lock);
+    memcpy(g_keys, held->keys, sizeof(g_keys));
+    memcpy(g_joypad, held->joypad, sizeof(g_joypad));
+    g_mouse_left = held->mouse_left ? 1 : 0;
+    g_mouse_right = held->mouse_right ? 1 : 0;
+    g_mouse_pending_dx = held->pending_dx;
+    g_mouse_pending_dy = held->pending_dy;
+    px68k_set_core_input(&held->core);
+    px68k_lock_leave(g_lock);
+}
+
 bool px68k_frontend_mount(const char *path)
 {
     struct retro_game_info info;

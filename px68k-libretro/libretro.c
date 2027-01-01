@@ -3217,6 +3217,24 @@ void px68k_set_direct_keys(int enabled)
    direct_keys_enabled = enabled ? 1 : 0;
 }
 
+static bool mbL = false, mbR = false;
+
+void px68k_get_core_input(px68k_core_input_t *input)
+{
+   memcpy(input->keys, Core_old_Key_State, sizeof(input->keys));
+   input->mouse_left  = mbL;
+   input->mouse_right = mbR;
+   Mouse_GetWaiting(&input->mouse_dx, &input->mouse_dy, &input->mouse_buttons);
+}
+
+void px68k_set_core_input(const px68k_core_input_t *input)
+{
+   memcpy(Core_old_Key_State, input->keys, sizeof(input->keys));
+   mbL = input->mouse_left != 0;
+   mbR = input->mouse_right != 0;
+   Mouse_SetWaiting(input->mouse_dx, input->mouse_dy, input->mouse_buttons);
+}
+
 static void handle_retrok(void)
 {
    int i;
@@ -3773,7 +3791,6 @@ void retro_run(void)
    int i;
    int mouse_x, mouse_y, mouse_l, mouse_r;
    bool updated    = false;
-   static bool mbL = false, mbR = false;
 
    if (firstcall)
    {

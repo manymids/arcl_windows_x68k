@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "arcl_direct_keys.h" /* px68k_core_input_t */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -59,6 +61,19 @@ void px68k_frontend_move_mouse(int dx, int dy);
 void px68k_frontend_get_mouse_state(int *left, int *right, int *pending_dx, int *pending_dy);
 
 void px68k_frontend_clear_input(void); /* keys + joypad + mouse buttons + pending motion */
+
+/* All of the above as bytes. A saved state keeps them next to the core's
+ * own, so that loading it holds what was held when it was saved. */
+#define PX68K_HELD_KEY_COUNT 512
+typedef struct {
+    uint8_t keys[PX68K_HELD_KEY_COUNT]; /* by RETROK_*, 1 = held */
+    uint8_t joypad[2][16];              /* by RETRO_DEVICE_ID_JOYPAD_* */
+    uint8_t mouse_left, mouse_right;
+    int32_t pending_dx, pending_dy;
+    px68k_core_input_t core;            /* what the core saw last */
+} px68k_held_input_t;
+void px68k_frontend_get_held(px68k_held_input_t *held);
+void px68k_frontend_set_held(const px68k_held_input_t *held);
 
 /* Disk swap via the core's own multi-disk interface (SET_DISK_CONTROL_
  * INTERFACE), which the core always registers in retro_init() regardless
